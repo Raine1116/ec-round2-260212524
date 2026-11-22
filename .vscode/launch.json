@@ -37,8 +37,11 @@
       "armToolchainPath": "E:/MR_round2/toolchain/arm-gcc/bin",
       "serverpath": "E:/MR_round2/toolchain/openocd/bin/openocd.exe",
 
-      // 启动后停在 main，适合第一次点灯时看程序是不是跑到了这里
-      "runToEntryPoint": "main",
+      // 故意不写 runToEntryPoint：
+      //   写了它，每次 F5 都会自动在 main 的 HAL_Init() 上停一次，
+      //   CPU 停着就什么都不跑——舵机不转、串口没输出、传感器没反应，
+      //   很容易被误判成"程序坏了/线接错了"。
+      //   去掉之后，烧完直接运行，需要断点就自己下。
 
       // F5 之前先编译，省得你忘了 build 就调试旧固件
       "preLaunchTask": "build (Debug)",
@@ -59,7 +62,6 @@
       ],
       "armToolchainPath": "E:/MR_round2/toolchain/arm-gcc/bin",
       "serverpath": "E:/MR_round2/toolchain/openocd/bin/openocd.exe",
-      "runToEntryPoint": "main",
       // 不停在任何地方，烧完就跑，按 F5 后直接断开也不会中断程序
       "preLaunchTask": "build (Debug)",
       "showDevDebugOutput": "none"
