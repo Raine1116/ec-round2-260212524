@@ -31,6 +31,11 @@
 | 2026-11-21 | `Core/Src/main.c` `Core/Inc/main.h` | 排查 LED 不亮：CubeMX 里 LED 配在 PA7，代码却操作 PC13，两处不一致 | 采用 | 改到 PC13 后板载灯正常闪烁 | 1b56831 |
 | 2026-11-22 | `Core/Src/main.c`（USER CODE 区） | 生成 T0 自检代码：USART1 打印工程名/系统时钟/复位原因、PC13 1Hz 非阻塞闪烁、PA0 按键 20ms 消抖切换 | 采用 | 串口实测 `sysclk=72000000`；`reset` 由 `SOFT PIN` 变 `PIN`（证明真在读 RCC_CSR）；按键切换常亮/闪烁实测正常 | 1b56831 |
 | 2026-11-22 | `Core/Src/main.c` `Core/Src/gpio.c` | 排查按键无效：PA0 被配成 `GPIO_Output` 而非 `GPIO_Input` | 采用 | 改为 `GPIO_MODE_INPUT` + `GPIO_PULLUP` 后按键生效 | 1b56831 |
+| 2026-11-22 | `MIN.ioc` `Core/Src/tim.c` | CubeMX 界面定位不到 TIM3 模式页，改为直接编辑 `.ioc` 添加 TIM3 CH1~CH4（PA6/PA7/PB0/PB1，PSC=35、ARR=39999 → 50Hz、步进 0.5µs） | 采用 | 重开 CubeMX 生成 `tim.c`，核对 `Prescaler=35` / `Period=39999`；四路引脚同步输出 500/1500/2000µs | cc88af7 |
+| 2026-11-22 | `Core/Src/mpu6050.c` `Core/Inc/mpu6050.h` `Core/Src/i2c.c` | 编写 MPU6050 驱动：一次连读 14 字节、WHO_AM_I 白名单、总线全地址扫描、400k→100k 降速回退、零偏校准与安装方向自动判定 | 采用 | 串口实测 `WHO_AM_I=0x70`（MPU6500 兼容片）、`az 均值=-18284`；自动翻正后 `pitch` 由 ±1799 稳定到 0±2(0.1°) | 088b0d4 |
+| 2026-11-22 | `Core/Src/main.c`（USER CODE 区） | 主循环接入 PWM 档位测试与姿态采样：非阻塞时间戳调度、上电快闪签名、分层诊断打印 | 采用 | 串口输出 T0 自检 + `[T4]` 校准行 + `pitch` 实时值；翘动模块 pitch 跟手 | d1dec58 |
+| 2026-11-22 | `.vscode/launch.json` | 定位并删除 `runToEntryPoint`：它让调试器停在 `HAL_Init()`，表现为"舵机不转、串口无输出" | 采用 | 删除后 F5 直接运行，串口与 PWM 同时工作 | 08dcbbe |
+| 2026-11-22 | `CMakeLists.txt` | C 标准 C11→C17（任务书 2.2 要求）、加入 `mpu6050.c` 与 `libm` | 采用 | `cmake --build --preset Debug` 28/28 通过、零警告 | 088b0d4 |
 
 ---
 
@@ -42,6 +47,10 @@
 | 用 `HAL_Delay(500)` 做 LED 闪烁 | 阻塞式，会把主循环卡死，后面加 PWM/I2C/USB 时会导致 USB 掉线、舵机抖动。改用 `HAL_GetTick()` 比时间戳的协作式写法 |
 | 外部 LED 接面包板做点灯验证 | 板载 PC13 LED 已满足 T0 判据（"LED 以 1Hz 闪烁"），外接 LED 属额外工作，留作后面调试指示用 |
 | 用 ST-Link 的 3.3V 给外接电路供电并与 USB-TTL 共用 | 两路 3.3V 并联会互相灌电流，实测导致 ST-Link 报 `DEV_CONNECT_ERR` 无法连接目标。改为只共地、各自供电 |
+| I2C 速率写死 400kHz | 面包板 + 20cm 杜邦线的分布电容远大于 PCB，实测出现"地址能应答、寄存器读不出"。改为运行时降速到 100kHz 重试并记录实际速率 |
+| WHO_AM_I 判定写死 `== 0x68` | 实测模块标称 MPU6050、芯片却是 MPU6500（ID `0x70`），写死会把可用器件判死。改为白名单，并在串口注明"兼容片" |
+| 把安装方向写死成一个负号常数 | 传感器最终要装到小臂上，朝向由机械结构决定，写死则换结构就要改代码。改为校准时用 az 均值自动判定符号 |
+| 用阻塞式 `HAL_Delay` 做主循环节拍 | 会卡死主循环，导致 USB 掉线与舵机抖动。改为 `HAL_GetTick()` 时间戳比较 |
 
 ---
 
