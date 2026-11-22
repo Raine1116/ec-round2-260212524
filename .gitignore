@@ -59,3 +59,7 @@ tests/host/*.exe
 tests/host/*.out
 tools/*.csv
 __pycache__/
+
+# CubeMX 配置备份（.ioc 手改前的存档，不进仓库）
+*.ioc.bak*
+
