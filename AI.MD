@@ -26,11 +26,11 @@
 
 | 日期 | 涉及文件 / 模块 | 用途 | 是否采用 | 验证方式 | commit |
 |---|---|---|---|---|---|
-| 2026-11-21 | `CMakeLists.txt` `cmake/` | 排查 CubeMX 生成工程时的工具链选择错误（原选 EWARM，改为 CMake） | 采用 | `cmake --preset Debug` 构建通过 | 【填哈希】 |
-| 2026-11-21 | `Core/Src/main.c` 时钟树 | 修正时钟配置：HSE 8MHz → PLL×9 → 72MHz，AHB /1、APB1 /2 | 采用 | 串口打印 `sysclk : 72000000 Hz`，`pclk1 : 36000000 Hz` | 【填哈希】 |
-| 2026-11-21 | `Core/Src/main.c` `Core/Inc/main.h` | 排查 LED 不亮：CubeMX 里 LED 配在 PA7，代码却操作 PC13，两处不一致 | 采用 | 改到 PC13 后板载灯正常闪烁 | 【填哈希】 |
-| 2026-11-22 | `Core/Src/main.c`（USER CODE 区） | 生成 T0 自检代码：USART1 打印工程名/系统时钟/复位原因、PC13 1Hz 非阻塞闪烁、PA0 按键 20ms 消抖切换 | 采用 | 串口实测 `sysclk=72000000`；`reset` 由 `SOFT PIN` 变 `PIN`（证明真在读 RCC_CSR）；按键切换常亮/闪烁实测正常 | 【填哈希】 |
-| 2026-11-22 | `Core/Src/main.c` `Core/Src/gpio.c` | 排查按键无效：PA0 被配成 `GPIO_Output` 而非 `GPIO_Input` | 采用 | 改为 `GPIO_MODE_INPUT` + `GPIO_PULLUP` 后按键生效 | 【填哈希】 |
+| 2026-11-21 | `CMakeLists.txt` `cmake/` | 排查 CubeMX 生成工程时的工具链选择错误（原选 EWARM，改为 CMake） | 采用 | `cmake --preset Debug` 构建通过 | 1b56831 |
+| 2026-11-21 | `Core/Src/main.c` 时钟树 | 修正时钟配置：HSE 8MHz → PLL×9 → 72MHz，AHB /1、APB1 /2 | 采用 | 串口打印 `sysclk : 72000000 Hz`，`pclk1 : 36000000 Hz` | 1b56831 |
+| 2026-11-21 | `Core/Src/main.c` `Core/Inc/main.h` | 排查 LED 不亮：CubeMX 里 LED 配在 PA7，代码却操作 PC13，两处不一致 | 采用 | 改到 PC13 后板载灯正常闪烁 | 1b56831 |
+| 2026-11-22 | `Core/Src/main.c`（USER CODE 区） | 生成 T0 自检代码：USART1 打印工程名/系统时钟/复位原因、PC13 1Hz 非阻塞闪烁、PA0 按键 20ms 消抖切换 | 采用 | 串口实测 `sysclk=72000000`；`reset` 由 `SOFT PIN` 变 `PIN`（证明真在读 RCC_CSR）；按键切换常亮/闪烁实测正常 | 1b56831 |
+| 2026-11-22 | `Core/Src/main.c` `Core/Src/gpio.c` | 排查按键无效：PA0 被配成 `GPIO_Output` 而非 `GPIO_Input` | 采用 | 改为 `GPIO_MODE_INPUT` + `GPIO_PULLUP` 后按键生效 | 1b56831 |
 
 ---
 
