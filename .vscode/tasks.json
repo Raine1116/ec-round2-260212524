@@ -1,0 +1,44 @@
+{
+  // ===================================================================
+  //  常用任务
+  //    Ctrl+Shift+B   → 编译（默认任务）
+  //    命令面板 → Tasks: Run Task → 选 "flash (ST-LINK)"
+  //
+  //  注意：任务里的 cmake / ninja 走 PATH。
+  //  如果 VSCode 是在装工具链之前打开的，它会继承旧的 PATH，
+  //  这时任务会报 "cmake 不是内部或外部命令"。
+  //  解决办法：把 VSCode 全部关掉重开。
+  // ===================================================================
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build (Debug)",
+      "type": "shell",
+      "command": "cmake",
+      "args": ["--build", "--preset", "Debug"],
+      "problemMatcher": ["$gcc"],
+      "group": { "kind": "build", "isDefault": true }
+    },
+    {
+      "label": "build (Release)",
+      "type": "shell",
+      "command": "cmake",
+      "args": ["--build", "--preset", "Release"],
+      "problemMatcher": ["$gcc"],
+      "group": "build"
+    },
+    {
+      "label": "flash (ST-LINK)",
+      "detail": "用 STM32_Programmer_CLI 烧录 build/Debug/MIN.elf，不依赖 gdb / OpenOCD",
+      "type": "shell",
+      "command": "C:/Users/PC/AppData/Local/STM32Cube/bundles/programmer/2.23.0/bin/STM32_Programmer_CLI.exe",
+      "args": [
+        "-c", "port=SWD", "freq=4000",
+        "-w", "${workspaceFolder}/build/Debug/MIN.elf",
+        "-v", "-rst"
+      ],
+      "dependsOn": ["build (Debug)"],
+      "problemMatcher": []
+    }
+  ]
+}

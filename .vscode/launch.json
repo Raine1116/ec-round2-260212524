@@ -1,0 +1,68 @@
+{
+  // ===================================================================
+  //  STM32F103C8T6 + ST-Link V2 + OpenOCD + Cortex-Debug
+  //
+  //  改这个文件的原因：
+  //    原来用的是 "servertype": "stutil"，它需要一个叫 st-util 的程序，
+  //    而你的环境里没有（ST 只装了 stlink-server / ST-LINK_gdbserver），
+  //    同时也找不到 arm-none-eabi-gdb.exe，所以 F5 直接报错。
+  //
+  //  现在改成 OpenOCD 方案：openocd 和 arm-none-eabi-gdb 都已经装好，
+  //  并且实测能连上你的 ST-Link（STLINK V2J48S7 / Cortex-M3 r2p1）。
+  //
+  //  两个关键字段（Cortex-Debug 不读 PATH，必须写绝对路径）：
+  //    armToolchainPath —— arm-none-eabi-gdb.exe 所在目录
+  //    serverpath       —— openocd.exe 所在路径
+  //
+  //  换电脑时只改这两个路径即可。
+  // ===================================================================
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "STM32 ST-Link (OpenOCD 调试)",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "openocd",
+      "cwd": "${workspaceFolder}",
+
+      // 你的构建产物在这里（用 cmake --preset Debug 生成）
+      "executable": "${workspaceFolder}/build/Debug/MIN.elf",
+
+      "device": "STM32F103C8",
+      "configFiles": [
+        "interface/stlink.cfg",
+        "target/stm32f1x.cfg"
+      ],
+
+      "armToolchainPath": "E:/MR_round2/toolchain/arm-gcc/bin",
+      "serverpath": "E:/MR_round2/toolchain/openocd/bin/openocd.exe",
+
+      // 启动后停在 main，适合第一次点灯时看程序是不是跑到了这里
+      "runToEntryPoint": "main",
+
+      // F5 之前先编译，省得你忘了 build 就调试旧固件
+      "preLaunchTask": "build (Debug)",
+
+      "showDevDebugOutput": "none"
+    },
+    {
+      "name": "STM32 ST-Link (只烧录不调试)",
+      "type": "cortex-debug",
+      "request": "launch",
+      "servertype": "openocd",
+      "cwd": "${workspaceFolder}",
+      "executable": "${workspaceFolder}/build/Debug/MIN.elf",
+      "device": "STM32F103C8",
+      "configFiles": [
+        "interface/stlink.cfg",
+        "target/stm32f1x.cfg"
+      ],
+      "armToolchainPath": "E:/MR_round2/toolchain/arm-gcc/bin",
+      "serverpath": "E:/MR_round2/toolchain/openocd/bin/openocd.exe",
+      "runToEntryPoint": "main",
+      // 不停在任何地方，烧完就跑，按 F5 后直接断开也不会中断程序
+      "preLaunchTask": "build (Debug)",
+      "showDevDebugOutput": "none"
+    }
+  ]
+}
