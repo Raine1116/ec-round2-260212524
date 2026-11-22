@@ -18,6 +18,8 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "i2c.h"
+#include "tim.h"
 #include "usart.h"
 #include "gpio.h"
 
@@ -26,6 +28,8 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+
+#include "mpu6050.h"   /* T4: 六轴姿态传感器（硬件 I2C，400kHz） */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -53,6 +57,25 @@ static uint8_t  s_blink_en   = 1;   /* 1=1Hz 闪烁  0=常亮 */
 static uint8_t  s_key_raw    = 1;   /* 按键原始电平：1=松开 0=按下 */
 static uint8_t  s_key_stable = 1;   /* 消抖后的稳定电平 */
 static uint32_t s_key_ms     = 0;   /* 原始电平发生变化的时刻(ms) */
+
+/* ===== T1 PWM 验证用的状态 =====
+ * k_pwm_test 里是 TIM3 比较寄存器的值（不是微秒）。
+ * PSC=35 让定时器跑在 2MHz，即 1 个计数 = 0.5us，
+ * 所以 1000 -> 500us，3000 -> 1500us，4000 -> 2000us。
+ *
+ * 注意：一开始用的是 2500us（5000），结果舵机转到那一档就顶到机械限位、
+ * 堵转拉电流，5V 当场被拉垮，舵机就停住不动了。
+ * 现在收到 2000us，留出安全余量 —— 任务书也写明"实测多在 500~2400us，
+ * 以标定结果为准"，标定完成前不要在边界上试探。 */
+static const uint16_t k_pwm_test[3] = {1000u, 3000u, 4000u};
+static uint8_t  s_pwm_idx = 0;      /* 当前处于第几档 */
+static uint32_t s_pwm_ms  = 0;      /* 上次换档的时刻(ms) */
+
+/* ===== T4 姿态检测 ===== */
+static uint8_t  s_mpu_state    = 0;   /* 1 = 初始化成功，允许采样 */
+static uint8_t  s_mpu_fail     = 0;   /* 连续失败次数，用于判定进入安全态 */
+static uint32_t s_mpu_ms       = 0;   /* 上次采样时刻 */
+static uint32_t s_mpu_print_ms = 0;   /* 上次打印时刻 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -100,14 +123,96 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_USART1_UART_Init();
+  MX_I2C1_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   T0_SelfTest();          /* T0: 串口打印工程名 / 系统时钟 / 复位原因 */
+
+  /* T1: 启动 TIM3 四路 PWM。
+   * CubeMX 只做"配置"（时钟、预分频、周期、引脚复用），
+   * 不会自动"启动"输出 —— 不调 HAL_TIM_PWM_Start 的话引脚一直是低电平。 */
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2);
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3);
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_4);
+
+  /* T4: 探活 + 初始化 + 静止零偏校准。
+   * 校准必须在"模块静止、目标姿态"下做，所以放在开机初始化阶段，
+   * 而不是运行中等——运行中机构在动，采到的"零偏"里混着运动加速度。 */
+  if (mpu6050_init() != 0u) {
+    if (mpu6050_calibrate(100u) != 0u) {
+      s_mpu_state = 1u;
+      T0_Printf("[T4] MPU6050 ok, addr=0x%02X, WHO_AM_I=0x%02X%s, I2C=%luHz\r\n",
+                (unsigned)mpu6050_addr(), (unsigned)mpu6050_who_raw(),
+                (mpu6050_who_raw() == 0x68u) ? "" : " (兼容片)", 
+                (unsigned long)mpu6050_bus_hz());
+      T0_Printf("[T4] 零偏校准完成；az 均值=%d，安装方向 Z%s\r\n",
+                (int)mpu6050_az_mean(),
+                (mpu6050_az_sign() > 0.0f) ? "朝上" : "朝下(已自动翻正)");
+      if (mpu6050_pitch_valid() == 0u) {
+        T0_Printf("[T4] 警告：校准时 Z 轴没吃到重力，pitch 不可信 —— 把模块平放后按复位重校\r\n");
+      }
+    } else {
+      T0_Printf("[T4] MPU6050 通信正常但校准失败\r\n");
+    }
+  } else {
+    /* 初始化失败时先报芯片 ID，再扫一遍总线：
+     * 有 ID 说明总线和片子都是好的，问题在型号/速率；
+     * 没 ID 且扫到设备说明"地址应答但读不出"，典型是线太长/速率太高。 */
+    uint8_t hit[8];
+    uint8_t n = mpu6050_scan(hit, 8u);
+
+    T0_Printf("[T4] MPU6050 初始化失败，WHO_AM_I=0x%02X，I2C=%luHz\r\n",
+              (unsigned)mpu6050_who_raw(), (unsigned long)mpu6050_bus_hz());
+    T0_Printf("[T4] 总线扫描：发现 %u 个设备\r\n", (unsigned)n);
+    for (uint8_t i = 0u; (i < n) && (i < 8u); i++) {
+      T0_Printf("[T4]   0x%02X 有应答\r\n", (unsigned)hit[i]);
+    }
+    if ((n > 0u) && (mpu6050_who_raw() == 0u)) {
+      T0_Printf("[T4] 地址能应答但寄存器读不出：多半是 400kHz 太快（面包板长线），代码已自动降速重试\r\n");
+    }
+  }
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    /* T1: 每 2 秒让四路同时换一次脉宽：500us -> 1500us -> 2500us -> 循环。
+     * 四路同一个值，是为了先验证"四路都能出波形"，
+     * 等接上舵机做标定阶段再让四路各自不同。 */
+    if ((HAL_GetTick() - s_pwm_ms) >= 2000u) {
+      uint16_t p = k_pwm_test[s_pwm_idx % 3u];
+      s_pwm_idx++;
+      s_pwm_ms = HAL_GetTick();
+      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, p);
+      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, p);
+      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, p);
+      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_4, p);
+    }
+
+    /* T4: 每 100ms 采一次姿态，每 500ms 打印一行（打印太频繁会拖慢控制节拍） */
+    if ((HAL_GetTick() - s_mpu_ms) >= 100u) {
+      s_mpu_ms = HAL_GetTick();
+
+      if (s_mpu_state != 0u) {
+        if (mpu6050_update() == 0u) {
+          if (s_mpu_fail < 255u) {
+            s_mpu_fail++;
+          }
+        } else {
+          s_mpu_fail = 0u;
+          if ((s_mpu_ms - s_mpu_print_ms) >= 500u) {
+            const mpu6050_sample_t *s = mpu6050_last();
+            s_mpu_print_ms = s_mpu_ms;
+            /* pitch 用 0.1° 整数打印，和协议里的单位一致，省得心算小数 */
+            T0_Printf("[T4] pitch=%d(0.1deg) ax=%d ay=%d az=%d\r\n",
+                      (int)s->pitch_d01, (int)s->ax, (int)s->ay, (int)s->az);
+          }
+        }
+      }
+    }
+
     T0_Loop();            /* 1Hz 闪烁 + 按键切换（非阻塞，内部查 HAL_GetTick） */
     /* USER CODE END WHILE */
 
@@ -245,6 +350,16 @@ static void T0_SelfTest(void)
 
   /* 读完必须清标志，否则下次上电读到的还是这一次的记录 */
   __HAL_RCC_CLEAR_RESET_FLAGS();
+
+  /* 上电签名：快闪 3 下（100ms 亮 / 100ms 灭）。
+   * 旧固件没有这个动作，所以"上电瞬间快闪 3 下"就证明烧进去的是新程序。 */
+  for (uint32_t i = 0; i < 3U; i++) {
+    T0_SetLed(1U);
+    HAL_Delay(100U);
+    T0_SetLed(0U);
+    HAL_Delay(100U);
+  }
+  s_led_ms = HAL_GetTick();
 }
 
 static void T0_Loop(void)
