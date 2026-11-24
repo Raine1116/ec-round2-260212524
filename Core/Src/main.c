@@ -86,6 +86,12 @@ static uint8_t  s_cal_axis = 0u;              /* 当前正在标定的轴 */
 #define CAL_HARD_MAX_US  2500u
 #define CAL_STEP_US       50u    /* 一次点动多少微秒 */
 
+/* T4 姿态打印周期。
+ * 标定模式下放慢到 5 秒一行 —— 2Hz 的姿态流水会把 [CAL] 的操作反馈冲掉，
+ * 标定时最需要看清的是「我按了一下，脉宽变成多少」。
+ * 正常运行时恢复 2Hz（和协议里 0.5s 的状态帧节奏一致）。 */
+#define T4_PRINT_MS   (((APP_RUN_MODE) == (APP_MODE_CALIB)) ? 5000u : 500u)
+
 /* ===== 按键事件 =====
  * 一个按键要做三件事，靠「按了多久」区分：
  *   短按 <300ms    : 当前轴 +50us
@@ -244,7 +250,7 @@ int main(void)
           }
         } else {
           s_mpu_fail = 0u;
-          if ((s_mpu_ms - s_mpu_print_ms) >= 500u) {
+          if ((s_mpu_ms - s_mpu_print_ms) >= T4_PRINT_MS) {
             const mpu6050_sample_t *s = mpu6050_last();
             s_mpu_print_ms = s_mpu_ms;
             /* pitch 用 0.1° 整数打印，和协议里的单位一致，省得心算小数 */
