@@ -1,11 +1,24 @@
 {
-    "cmake.cmakePath": "cube-cmake",
-    "cmake.configureArgs": [
-        "-DCMAKE_COMMAND=cube-cmake"
-    ],
+    // ===================================================================
+    //  为什么改这个文件：
+    //    STM32 扩展自动写入了 "cmake.cmakePath": "cube-cmake"，
+    //    但环境里根本没有 cube-cmake 这个程序（ST 的 bundle 装的是 cmake.exe，
+    //    不是 cube-cmake 包装器），于是每次配置都报：
+    //      Error: spawn cube-cmake ENOENT
+    //    状态栏点「生成」也会失败。
+    //
+    //  改法：让 VSCode 的 CMake 工具用和我们命令行完全同一个 cmake
+    //    （Python 装的 4.4.5，已经在用户 PATH 里）。
+    //    同一个 cmake 意味着「终端能编、VSCode 也能编」，不会出现
+    //    两个 CMake 版本互相覆盖 build 目录的怪问题。
+    //
+    //  注意：改完要**把 VSCode 全部关掉重开**，因为进程启动时的 PATH 已经被继承下来了。
+    // ===================================================================
+    "cmake.cmakePath": "C:/Users/PC/AppData/Local/Programs/Python/Python314/Scripts/cmake.exe",
     "cmake.preferredGenerators": [
         "Ninja"
     ],
+    "cmake.useCMakePresets": "always",
     "stm32cube-ide-clangd.path": "cube",
     "stm32cube-ide-clangd.arguments": [
         "starm-clangd",
