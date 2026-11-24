@@ -30,6 +30,7 @@
 #include <string.h>
 
 #include "mpu6050.h"   /* T4: 六轴姿态传感器（硬件 I2C，400kHz） */
+#include "app_joint.h" /* T1/T3: 关节标定表 + 角度/脉宽映射 */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -58,18 +59,49 @@ static uint8_t  s_key_raw    = 1;   /* 按键原始电平：1=松开 0=按下 */
 static uint8_t  s_key_stable = 1;   /* 消抖后的稳定电平 */
 static uint32_t s_key_ms     = 0;   /* 原始电平发生变化的时刻(ms) */
 
-/* ===== T1 PWM 验证用的状态 =====
- * k_pwm_test 里是 TIM3 比较寄存器的值（不是微秒）。
- * PSC=35 让定时器跑在 2MHz，即 1 个计数 = 0.5us，
- * 所以 1000 -> 500us，3000 -> 1500us，4000 -> 2000us。
+/* ===== 运行模式 =====
+ * 同一个工程里放几种模式，靠下面这个宏切换。
+ * 好处是都不用改 CubeMX 配置，行为差异全在软件里，答辩时也好讲。
  *
- * 注意：一开始用的是 2500us（5000），结果舵机转到那一档就顶到机械限位、
- * 堵转拉电流，5V 当场被拉垮，舵机就停住不动了。
- * 现在收到 2000us，留出安全余量 —— 任务书也写明"实测多在 500~2400us，
- * 以标定结果为准"，标定完成前不要在边界上试探。 */
-static const uint16_t k_pwm_test[3] = {1000u, 3000u, 4000u};
-static uint8_t  s_pwm_idx = 0;      /* 当前处于第几档 */
-static uint32_t s_pwm_ms  = 0;      /* 上次换档的时刻(ms) */
+ *   APP_MODE_ASSEMBLY : 四路恒定 1500us，装摇臂时对中位用
+ *   APP_MODE_CALIB    : T3 标定，单路点动，测出每个关节的真实安全行程
+ *   APP_MODE_RUN      : 正式运行（T2 插补 / T5a 上报，后续接入）
+ */
+#define APP_MODE_ASSEMBLY  0
+#define APP_MODE_CALIB     1
+#define APP_MODE_RUN       2
+#define APP_RUN_MODE       APP_MODE_CALIB
+
+/* ===== T3 标定用的状态 =====
+ * 只记录「每个关节实际试到过的脉宽」，不改标定表 ——
+ * 标定结束后由人把数字抄进 app_joint.c 的表里。
+ * 这样表里的值永远是「经过人确认的」，代码不会自己偷偷改参数。 */
+static uint16_t s_cal_pulse[APP_JOINT_NUM];   /* 当前脉宽(us) */
+static uint16_t s_cal_min[APP_JOINT_NUM];     /* 试到过的最小脉宽(us) */
+static uint16_t s_cal_max[APP_JOINT_NUM];     /* 试到过的最大脉宽(us) */
+static uint8_t  s_cal_axis = 0u;              /* 当前正在标定的轴 */
+
+/* 标定时的硬边界：宁可夹住，也不能把 3000us 这种脉宽直接发给舵机 */
+#define CAL_HARD_MIN_US  500u
+#define CAL_HARD_MAX_US  2500u
+#define CAL_STEP_US       50u    /* 一次点动多少微秒 */
+
+/* ===== 按键事件 =====
+ * 一个按键要做三件事，靠「按了多久」区分：
+ *   短按 <300ms    : 当前轴 +50us
+ *   中按 300~1000ms: 当前轴 -50us
+ *   长按 >1000ms   : 切换到下一个轴
+ * 这样不用加第二个按键，宿舍里也好操作。 */
+typedef enum {
+    KEY_EV_NONE = 0,
+    KEY_EV_SHORT,     /* < 300ms  */
+    KEY_EV_MEDIUM,    /* 300~1000ms */
+    KEY_EV_LONG       /* > 1000ms */
+} key_event_t;
+
+static uint32_t s_key_down_ms = 0;    /* 按下时刻 */
+static uint8_t  s_key_pressed = 0u;   /* 1 = 当前处于按下状态 */
+
 
 /* ===== T4 姿态检测 ===== */
 static uint8_t  s_mpu_state    = 0;   /* 1 = 初始化成功，允许采样 */
@@ -85,7 +117,14 @@ static void        T0_Printf(const char *fmt, ...);
 static const char *T0_ResetCause(void);
 static void        T0_SelfTest(void);
 static void        T0_SetLed(uint8_t on);
-static void        T0_Loop(void);
+static void        T0_BlinkLoop(void);
+static key_event_t Key_Scan(void);
+static void        Pwm_SetPulse(uint8_t axis, uint16_t pulse_us);
+static void        Cal_Init(void);
+static void        Cal_ApplyAll(void);
+static void        Cal_Jog(int16_t delta_us);
+static void        Cal_NextAxis(void);
+static void        Cal_Loop(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -136,6 +175,18 @@ int main(void)
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_4);
 
+  /* 上电先给四路一个确定的位置。
+   * 舵机在没收到脉冲时是"软"的（不输出力矩、不保持），
+   * 所以每次上电都必须先发零位脉宽，让它到一个已知姿态，
+   * 否则机构会停在断电前的位置，第一次动的时候不知道会甩到哪。 */
+#if (APP_RUN_MODE == APP_MODE_CALIB)
+  Cal_Init();
+#else
+  for (uint8_t i = 0u; i < APP_JOINT_NUM; i++) {
+    Pwm_SetPulse(i, g_app_joint[i].pulse_zero_us);
+  }
+#endif
+
   /* T4: 探活 + 初始化 + 静止零偏校准。
    * 校准必须在"模块静止、目标姿态"下做，所以放在开机初始化阶段，
    * 而不是运行中等——运行中机构在动，采到的"零偏"里混着运动加速度。 */
@@ -178,18 +229,9 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    /* T1: 每 2 秒让四路同时换一次脉宽：500us -> 1500us -> 2500us -> 循环。
-     * 四路同一个值，是为了先验证"四路都能出波形"，
-     * 等接上舵机做标定阶段再让四路各自不同。 */
-    if ((HAL_GetTick() - s_pwm_ms) >= 2000u) {
-      uint16_t p = k_pwm_test[s_pwm_idx % 3u];
-      s_pwm_idx++;
-      s_pwm_ms = HAL_GetTick();
-      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, p);
-      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, p);
-      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, p);
-      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_4, p);
-    }
+#if (APP_RUN_MODE == APP_MODE_CALIB)
+    Cal_Loop();           /* T3 标定：短按 +50us / 中按 -50us / 长按切轴 */
+#endif
 
     /* T4: 每 100ms 采一次姿态，每 500ms 打印一行（打印太频繁会拖慢控制节拍） */
     if ((HAL_GetTick() - s_mpu_ms) >= 100u) {
@@ -213,7 +255,7 @@ int main(void)
       }
     }
 
-    T0_Loop();            /* 1Hz 闪烁 + 按键切换（非阻塞，内部查 HAL_GetTick） */
+    T0_BlinkLoop();       /* 1Hz 闪烁（非阻塞，内部查 HAL_GetTick） */
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -362,35 +404,197 @@ static void T0_SelfTest(void)
   s_led_ms = HAL_GetTick();
 }
 
-static void T0_Loop(void)
+static void T0_BlinkLoop(void)
 {
   uint32_t now = HAL_GetTick();
 
-  /* ---------- LED：1Hz 闪烁（500ms 翻转一次） ---------- */
+  /* LED：1Hz 闪烁（500ms 翻转一次）。
+   * 它在这里的作用是"心跳" —— 只要还在闪，就说明主循环没被卡死。
+   * 这一条在调试时非常好用：程序一卡（比如死等 I2C），灯立刻就不闪了。 */
   if (s_blink_en != 0U) {
     if ((now - s_led_ms) >= 500U) {
       s_led_ms = now;
       T0_SetLed((uint8_t)(!s_led_on));
     }
   }
+}
 
-  /* ---------- 按键：20ms 消抖，按下切换 闪烁 ⇄ 常亮 ---------- */
-  {
-    /* PA0 内部上拉：松开读到 SET(1)，按下被拉到 GND 读到 RESET(0) */
-    uint8_t raw = (HAL_GPIO_ReadPin(KEY_GPIO_Port, KEY_Pin) == GPIO_PIN_SET) ? 1U : 0U;
+/*
+ * 按键扫描：20ms 消抖 + 按住时长分类。
+ *
+ * 为什么按下/松开都要消抖：
+ *   机械按键在按下和松开两个瞬间都会抖十几个 ms，只对下降沿消抖的话，
+ *   松开时的一次抖动可能被当成"又按了一次"。
+ *   这里对"电平变化"统一消抖，得到干净的 s_key_stable，再按边沿处理。
+ *
+ * 为什么在"松开"时才判定长按：
+ *   这样一次按键只产生一个确定的结论，不会出现"按到 1 秒时先触发一次长按、
+ *   松开又触发一次"的双触发。代价是长按要等松手，操作上完全可接受。
+ */
+static key_event_t Key_Scan(void)
+{
+  uint32_t now = HAL_GetTick();
+  uint8_t  raw = (HAL_GPIO_ReadPin(KEY_GPIO_Port, KEY_Pin) == GPIO_PIN_SET) ? 1U : 0U;
 
-    if (raw != s_key_raw) {
-      s_key_raw = raw;                 /* 电平变了，重新计时（消抖窗口起点） */
-      s_key_ms  = now;
-    } else if (((now - s_key_ms) >= 20U) && (raw != s_key_stable)) {
-      /* 稳定 20ms 才认，防止机械抖动被当成多次按键 */
-      s_key_stable = raw;
-      if (s_key_stable == 0U) {        /* 下降沿 = 按下 */
-        s_blink_en = (uint8_t)(!s_blink_en);
-        T0_SetLed(1U);                 /* 先点亮，给一个即时反馈 */
-        s_led_ms = now;
+  if (raw != s_key_raw) {
+    s_key_raw = raw;                  /* 电平变了，重新计时（消抖窗口起点） */
+    s_key_ms  = now;
+  } else if (((now - s_key_ms) >= 20U) && (raw != s_key_stable)) {
+    s_key_stable = raw;
+    if (s_key_stable == 0U) {
+      /* 下降沿 = 按下，记住按下时刻 */
+      s_key_pressed = 1u;
+      s_key_down_ms = now;
+    } else if (s_key_pressed != 0u) {
+      /* 上升沿 = 松开，按住了多久决定事件类型 */
+      uint32_t dur = now - s_key_down_ms;
+      s_key_pressed = 0u;
+      if (dur < 300U) {
+        return KEY_EV_SHORT;
       }
+      if (dur < 1000U) {
+        return KEY_EV_MEDIUM;
+      }
+      return KEY_EV_LONG;
     }
+  }
+  return KEY_EV_NONE;
+}
+
+/* ==================================================================
+ *  T1: 脉宽输出
+ *
+ *  TIM3 的计数时钟 = 72MHz / (PSC+1) = 72MHz / 36 = 2MHz
+ *  即 1 个计数 = 0.5us，所以「微秒数 × 2 = 比较寄存器值」。
+ *
+ *  为什么不让上层直接写比较值：
+ *    比较值和定时器配置强相关。哪天 PSC 改了，所有写比较值的地方都要跟着改。
+ *    这里把"微秒 -> 比较值"的换算收在一处，上层永远只谈微秒。
+ * ================================================================== */
+static void Pwm_SetPulse(uint8_t axis, uint16_t pulse_us)
+{
+  uint32_t ch;
+
+  switch (axis) {
+    case APP_JOINT_BASE:  ch = TIM_CHANNEL_1; break;
+    case APP_JOINT_SHLD:  ch = TIM_CHANNEL_2; break;
+    case APP_JOINT_ELBOW: ch = TIM_CHANNEL_3; break;
+    case APP_JOINT_CLAW:  ch = TIM_CHANNEL_4; break;
+    default: return;                  /* 轴号越界就直接不输出，比乱写寄存器安全 */
+  }
+
+  __HAL_TIM_SET_COMPARE(&htim3, ch, (uint32_t)pulse_us * 2U);
+}
+
+/* ==================================================================
+ *  T3: 标定模式
+ *
+ *  目的：在"不知道舵机内部实际能转到哪"的前提下，用最小风险的办法，
+ *        逐路把每个关节的真实安全行程试出来，写成标定表。
+ *
+ *  安全性来自三条限制：
+ *    1. 一次只动一个关节，其他三个保持在零位不动 → 不会出现复合动作撞车；
+ *    2. 每次只走 50us（约 4.5 度），走一步看一眼，顶住了马上退回来；
+ *    3. 硬边界 500~2500us，就算手抖连按也不会把 2500us 以上的脉宽发出去。
+ * ================================================================== */
+static void Cal_Init(void)
+{
+  for (uint8_t i = 0u; i < APP_JOINT_NUM; i++) {
+    s_cal_pulse[i] = g_app_joint[i].pulse_zero_us;
+    s_cal_min[i]   = s_cal_pulse[i];
+    s_cal_max[i]   = s_cal_pulse[i];
+  }
+  s_cal_axis = 0u;
+  Cal_ApplyAll();
+
+  T0_Printf("\r\n[CAL] ===== T3 标定模式 =====\r\n");
+  T0_Printf("[CAL] 短按(<300ms)  = 当前轴 +%uus\r\n", (unsigned)CAL_STEP_US);
+  T0_Printf("[CAL] 中按(300~1000ms) = 当前轴 -%uus\r\n", (unsigned)CAL_STEP_US);
+  T0_Printf("[CAL] 长按(>1000ms) = 切到下一个轴\r\n");
+  T0_Printf("[CAL] 判断依据：转到位后听声音，有嗡嗡/咔咔声就是顶住了，立刻往回退\r\n");
+  T0_Printf("[CAL] 现在 J1 %s pulse=%uus angle=%d.%d度\r\n",
+            g_app_joint[s_cal_axis].name,
+            (unsigned)s_cal_pulse[s_cal_axis],
+            (int)(app_joint_pulse_to_angle(s_cal_axis, s_cal_pulse[s_cal_axis]) / 10),
+            (int)(app_joint_pulse_to_angle(s_cal_axis, s_cal_pulse[s_cal_axis]) % 10));
+}
+
+static void Cal_ApplyAll(void)
+{
+  for (uint8_t i = 0u; i < APP_JOINT_NUM; i++) {
+    Pwm_SetPulse(i, s_cal_pulse[i]);
+  }
+}
+
+static void Cal_Jog(int16_t delta_us)
+{
+  int32_t np = (int32_t)s_cal_pulse[s_cal_axis] + (int32_t)delta_us;
+
+  if (np < (int32_t)CAL_HARD_MIN_US) {
+    np = (int32_t)CAL_HARD_MIN_US;
+  }
+  if (np > (int32_t)CAL_HARD_MAX_US) {
+    np = (int32_t)CAL_HARD_MAX_US;
+  }
+  s_cal_pulse[s_cal_axis] = (uint16_t)np;
+
+  /* 只改当前轴，其他轴保持不动 */
+  Pwm_SetPulse(s_cal_axis, s_cal_pulse[s_cal_axis]);
+
+  /* 记录试到过的极值，切轴时一并打印，直接就是标定表要填的数字 */
+  if (s_cal_pulse[s_cal_axis] < s_cal_min[s_cal_axis]) {
+    s_cal_min[s_cal_axis] = s_cal_pulse[s_cal_axis];
+  }
+  if (s_cal_pulse[s_cal_axis] > s_cal_max[s_cal_axis]) {
+    s_cal_max[s_cal_axis] = s_cal_pulse[s_cal_axis];
+  }
+
+  T0_Printf("[CAL] J%u %s pulse=%uus angle=%d.%d度\r\n",
+            (unsigned)(s_cal_axis + 1u),
+            g_app_joint[s_cal_axis].name,
+            (unsigned)s_cal_pulse[s_cal_axis],
+            (int)(app_joint_pulse_to_angle(s_cal_axis, s_cal_pulse[s_cal_axis]) / 10),
+            (int)(app_joint_pulse_to_angle(s_cal_axis, s_cal_pulse[s_cal_axis]) % 10));
+}
+
+static void Cal_NextAxis(void)
+{
+  /* 切走之前先把这一路试出的范围报出来，抄下来就是标定表的一行 */
+  T0_Printf("[CAL] J%u %s 本次试到范围 %u~%uus（当前 %uus）\r\n",
+            (unsigned)(s_cal_axis + 1u),
+            g_app_joint[s_cal_axis].name,
+            (unsigned)s_cal_min[s_cal_axis],
+            (unsigned)s_cal_max[s_cal_axis],
+            (unsigned)s_cal_pulse[s_cal_axis]);
+
+  s_cal_axis = (uint8_t)((s_cal_axis + 1u) % APP_JOINT_NUM);
+
+  T0_Printf("[CAL] 现在是 J%u %s pulse=%uus\r\n",
+            (unsigned)(s_cal_axis + 1u),
+            g_app_joint[s_cal_axis].name,
+            (unsigned)s_cal_pulse[s_cal_axis]);
+}
+
+static void Cal_Loop(void)
+{
+  key_event_t ev = Key_Scan();
+
+  if (ev == KEY_EV_NONE) {
+    return;
+  }
+
+  /* 按键的即时反馈：每次按都翻转一次 LED（闪烁 <-> 常亮）。
+   * 一来操作时能确认"这次按键被认到了"，不用盯着串口；
+   * 二来 T0 的判据"按键能翻转 LED 状态"始终成立 —— 标定模式下也没有丢。 */
+  s_blink_en = (uint8_t)(!s_blink_en);
+  T0_SetLed(1U);
+  s_led_ms = HAL_GetTick();
+
+  switch (ev) {
+    case KEY_EV_SHORT:  Cal_Jog((int16_t)CAL_STEP_US);   break;
+    case KEY_EV_MEDIUM: Cal_Jog(-(int16_t)CAL_STEP_US);  break;
+    case KEY_EV_LONG:   Cal_NextAxis();                  break;
+    default:                                             break;
   }
 }
 

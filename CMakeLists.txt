@@ -47,7 +47,8 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
-    Core/Src/mpu6050.c
+    Core/Src/app_joint.c    # 关节标定表 + 角度/脉宽映射（T1 / T3）
+    Core/Src/mpu6050.c      # MPU6050/MPU6500 兼容驱动（T4）
 )
 
 # Add include paths
