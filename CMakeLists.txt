@@ -48,7 +48,8 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/Src/app_joint.c
-    Core/Src/app_profile.c    # 关节标定表 + 角度/脉宽映射（T1 / T3）
+    Core/Src/app_profile.c
+    Core/Src/app_motion.c    # 关节标定表 + 角度/脉宽映射（T1 / T3）
     Core/Src/mpu6050.c      # MPU6050/MPU6500 兼容驱动（T4）
 )
 

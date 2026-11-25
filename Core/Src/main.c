@@ -31,6 +31,7 @@
 
 #include "mpu6050.h"   /* T4: 六轴姿态传感器（硬件 I2C，400kHz） */
 #include "app_joint.h" /* T1/T3: 关节标定表 + 角度/脉宽映射 */
+#include "app_motion.h" /* T2: 四轴联动插补（200Hz / 梯形 / S 曲线） */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -128,7 +129,32 @@ static uint32_t s_run_home_ms = 0;          /* 回零起始时刻 */
 static uint32_t s_run_tick_ms = 0;          /* 上次刷新输出的时刻 */
 static uint8_t  s_run_auto    = 0u;         /* 0=手动 1=自动（状态位 bit0） */
 
-#define RUN_TICK_MS       20u      /* 输出刷新 50Hz（T2 会换成 200Hz 插补） */
+/* T2 演示序列：短按按键跑一遍，答辩现场按一下就有一套连贯动作 */
+typedef struct {
+  int16_t  ang[APP_JOINT_NUM];   /* 目标角 0.1° */
+  uint16_t dur_ms;               /* 走到这个姿势用多久 */
+  uint8_t  profile;              /* 0=阶跃 1=梯形 2=S 曲线 */
+  uint16_t hold_ms;              /* 到位后停多久再接下一步 */
+} run_demo_step_t;
+
+#define RUN_DEMO_STEPS  6u
+
+static const run_demo_step_t k_demo[RUN_DEMO_STEPS] = {
+  /*                        底座  肩   肘  夹爪   时长  曲线 停留 */
+  { {   0,   0,    0,   0 },  800u, 2u, 300u },   /* 1 回中位 */
+  { { 300, 150,  400,  30 }, 1200u, 2u, 400u },   /* 2 转向左前，伸出去 */
+  { { 300, 250, -400,  30 }, 1200u, 2u, 400u },   /* 3 抬高，肘回收 */
+  { { 300, 250, -400, -40 },  500u, 1u, 700u },   /* 4 夹紧（梯形，快一点像"抓住"）*/
+  { {-300,  50,  600, -40 }, 1400u, 2u, 400u },   /* 5 大跨度甩到右后 */
+  { {   0,   0,    0,   0 }, 1200u, 2u, 800u },   /* 6 回中位收尾 */
+};
+
+static uint8_t  s_demo_run      = 0u;   /* 1 = 演示序列正在跑 */
+static uint8_t  s_demo_idx      = 0u;   /* 当前第几步 */
+static uint16_t s_demo_hold_ms  = 0u;   /* 当前这一步到位后要停多久 */
+static uint32_t s_demo_hold_at  = 0u;   /* 停留开始的时刻 */
+
+#define RUN_TICK_MS       APP_MOTION_TICK_MS   /* 插补周期 5ms = 200Hz（任务书 ≥200Hz）*/
 #define RUN_HOME_MS      600u      /* 上电回零时长 */
 #define RUN_HOME_FROM_US 1500u     /* 回零起点：舵机上电时的默认中位 */
 #endif /* APP_RUN_MODE == APP_MODE_RUN */
@@ -166,6 +192,8 @@ static uint8_t     Run_StatusByte(void);
 static void        Run_PrintStatus(void);
 static void        Run_TestClamp(void);
 static void        Run_PrintAngle(const char *tag, int16_t angle_d01);
+static void        Run_DemoStart(void);
+static void        Run_DemoTick(uint32_t now);
 #endif
 /* USER CODE END PFP */
 
@@ -740,6 +768,15 @@ static void Run_Init(void)
               (unsigned)c->pulse_zero_us,
               (unsigned)(span_a / 10u), (unsigned)(span_a % 10u));
   }
+
+  /* 插补状态从「当前姿态」起步：起点错了第一步就会跳 */
+  app_motion_reset(s_run_act);
+  s_demo_run     = 0u;
+  s_demo_idx     = 0u;
+  s_demo_hold_ms = 0u;
+  s_demo_hold_at = 0u;
+  T0_Printf("[T2] 插补周期 %ums (%uHz)，短按按键跑一遍演示动作\r\n",
+            (unsigned)RUN_TICK_MS, (unsigned)(1000u / RUN_TICK_MS));
 }
 
 static void Run_PrintStatus(void)
@@ -809,6 +846,55 @@ static void Run_TestClamp(void)
   T0_Printf("[T3] 自测结果：%s\r\n", (bad == 0u) ? "全部通过" : "有异常，检查标定表");
 }
 
+/* 启动（或重头播放）演示序列：从第 1 步开始 */
+static void Run_DemoStart(void)
+{
+  s_demo_run     = 1u;
+  s_demo_idx     = 0u;
+  s_demo_hold_ms = 0u;
+  s_demo_hold_at = 0u;
+  (void)app_motion_start(k_demo[0].ang, k_demo[0].dur_ms, k_demo[0].profile);
+  T0_Printf("[T2] 演示开始：%u 步\r\n", (unsigned)RUN_DEMO_STEPS);
+}
+
+/* 演示序列推进：等当前一步「动完 + 停留够」再发下一步。
+ * 不用 delay：主循环不能停，按键和姿态采样都要继续跑。 */
+static void Run_DemoTick(uint32_t now)
+{
+  if (s_demo_run == 0u) {
+    return;
+  }
+
+  if (s_demo_hold_ms != 0u) {                 /* 停留阶段 */
+    if ((now - s_demo_hold_at) < (uint32_t)s_demo_hold_ms) {
+      return;
+    }
+    s_demo_hold_ms = 0u;
+    s_demo_idx++;
+  }
+  else if (app_motion_busy() != 0u) {
+    return;                                   /* 这一步还没走完 */
+  }
+
+  if (s_demo_idx >= (uint8_t)RUN_DEMO_STEPS) {
+    s_demo_run = 0u;
+    T0_Printf("[T2] 演示结束，回到手动\r\n");
+    return;
+  }
+
+  if (app_motion_start(k_demo[s_demo_idx].ang,
+                       (uint32_t)k_demo[s_demo_idx].dur_ms,
+                       k_demo[s_demo_idx].profile) != 0u) {
+    T0_Printf("[T2] 步骤 %u/%u 时长 %ums 曲线 %s\r\n",
+              (unsigned)(s_demo_idx + 1u), (unsigned)RUN_DEMO_STEPS,
+              (unsigned)k_demo[s_demo_idx].dur_ms,
+              (k_demo[s_demo_idx].profile == 2u) ? "S" :
+              ((k_demo[s_demo_idx].profile == 1u) ? "梯形" : "阶跃"));
+  }
+  s_demo_hold_ms = k_demo[s_demo_idx].hold_ms;
+  s_demo_hold_at = now;
+}
+
 static void Run_Loop(void)
 {
   uint32_t now = HAL_GetTick();
@@ -833,24 +919,37 @@ static void Run_Loop(void)
     if (el >= RUN_HOME_MS) {
       s_run_homing  = 0u;
       s_run_tick_ms = now;
+      app_motion_reset(s_run_act);      /* 回零后的姿态就是插补起点 */
       T0_Printf("[T3] 回零完成，状态=0x%02X\r\n", (unsigned)Run_StatusByte());
     }
     return;
   }
 
-  /* ---- 阶段 2：按 50Hz 把目标角刷成脉宽 ---- */
+  /* ---- 阶段 2：200Hz 插补 ----
+   * 每 5ms 推一拍：app_motion_tick 按速度曲线算出这一拍的角度，
+   * 再由 app_joint 换成脉宽。四轴共用同一个进度，所以同起同停。 */
   if ((now - s_run_tick_ms) >= RUN_TICK_MS) {
-    s_run_tick_ms = now;
-    for (i = 0u; i < APP_JOINT_NUM; i++) {
-      uint16_t p = app_joint_angle_to_pulse(i, s_run_tgt[i]);   /* 双保险之二 */
+    uint32_t dt = now - s_run_tick_ms;
 
-      if (p != s_run_out[i]) {
-        s_run_out[i] = p;
-        Pwm_SetPulse(i, p);
+    s_run_tick_ms = now;
+
+    if (app_motion_tick(dt) != 0u) {
+      const int16_t *out = app_motion_out();
+
+      for (i = 0u; i < APP_JOINT_NUM; i++) {
+        uint16_t p = app_joint_angle_to_pulse(i, out[i]);   /* 双保险之二 */
+
+        if (p != s_run_out[i]) {
+          s_run_out[i] = p;
+          Pwm_SetPulse(i, p);
+        }
+        s_run_act[i] = out[i];
       }
-      s_run_act[i] = app_joint_pulse_to_angle(i, s_run_out[i]);
     }
   }
+
+  /* ---- 阶段 2b：演示序列推进 ---- */
+  Run_DemoTick(now);
 
   /* ---- 阶段 3：按键 ---- */
   switch (Key_Scan()) {
@@ -859,6 +958,7 @@ static void Run_Loop(void)
       s_blink_en = (uint8_t)(!s_blink_en);
       T0_SetLed(1u);
       s_led_ms = now;
+      Run_DemoStart();          /* 同时启动/重头播放演示动作 */
       break;
     case KEY_EV_MEDIUM:
       Run_PrintStatus();
