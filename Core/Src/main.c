@@ -70,12 +70,15 @@ static uint32_t s_key_ms     = 0;   /* 原始电平发生变化的时刻(ms) */
 #define APP_MODE_ASSEMBLY  0
 #define APP_MODE_CALIB     1
 #define APP_MODE_RUN       2
-#define APP_RUN_MODE       APP_MODE_CALIB
+/* 当前用哪个模式。要重测某个关节的行程就改成 APP_MODE_CALIB 重新编译；
+ * 测完再改回 APP_MODE_RUN（T5a 接上位机时用的就是 RUN）。 */
+#define APP_RUN_MODE       APP_MODE_RUN
 
 /* ===== T3 标定用的状态 =====
  * 只记录「每个关节实际试到过的脉宽」，不改标定表 ——
  * 标定结束后由人把数字抄进 app_joint.c 的表里。
  * 这样表里的值永远是「经过人确认的」，代码不会自己偷偷改参数。 */
+#if (APP_RUN_MODE == APP_MODE_CALIB)
 static uint16_t s_cal_pulse[APP_JOINT_NUM];   /* 当前脉宽(us) */
 static uint16_t s_cal_min[APP_JOINT_NUM];     /* 试到过的最小脉宽(us) */
 static uint16_t s_cal_max[APP_JOINT_NUM];     /* 试到过的最大脉宽(us) */
@@ -85,6 +88,7 @@ static uint8_t  s_cal_axis = 0u;              /* 当前正在标定的轴 */
 #define CAL_HARD_MIN_US  500u
 #define CAL_HARD_MAX_US  2500u
 #define CAL_STEP_US       50u    /* 一次点动多少微秒 */
+#endif /* APP_RUN_MODE == APP_MODE_CALIB */
 
 /* T4 姿态打印周期。
  * 标定模式下放慢到 5 秒一行 —— 2Hz 的姿态流水会把 [CAL] 的操作反馈冲掉，
@@ -108,6 +112,27 @@ typedef enum {
 static uint32_t s_key_down_ms = 0;    /* 按下时刻 */
 static uint8_t  s_key_pressed = 0u;   /* 1 = 当前处于按下状态 */
 
+/* ===== T3 运行态（APP_MODE_RUN） =====
+ * 数据流：目标角(0.1°) -> 标定表换算 -> 脉宽(us) -> 比较寄存器
+ * 中间夹两道保护：
+ *   1. 越界钳位：目标角超出标定行程就夹到边界，并置状态位 bit2；
+ *   2. 上电回零：开机先花 600ms 从 1500us 平滑走到各轴零位，
+ *      而不是一步跳过去（一步跳会让肩关节猛甩一下，容易撞限位）。 */
+#if (APP_RUN_MODE == APP_MODE_RUN)
+static int16_t  s_run_tgt[APP_JOINT_NUM];   /* 目标角 0.1° */
+static int16_t  s_run_act[APP_JOINT_NUM];   /* 实际角 0.1°（由输出脉宽反算） */
+static uint16_t s_run_out[APP_JOINT_NUM];   /* 当前输出脉宽 us */
+static uint8_t  s_run_ovr[APP_JOINT_NUM];   /* 1 = 该轴上次命令越界被钳位 */
+static uint8_t  s_run_homing  = 1u;         /* 1 = 正在回零 */
+static uint32_t s_run_home_ms = 0;          /* 回零起始时刻 */
+static uint32_t s_run_tick_ms = 0;          /* 上次刷新输出的时刻 */
+static uint8_t  s_run_auto    = 0u;         /* 0=手动 1=自动（状态位 bit0） */
+
+#define RUN_TICK_MS       20u      /* 输出刷新 50Hz（T2 会换成 200Hz 插补） */
+#define RUN_HOME_MS      600u      /* 上电回零时长 */
+#define RUN_HOME_FROM_US 1500u     /* 回零起点：舵机上电时的默认中位 */
+#endif /* APP_RUN_MODE == APP_MODE_RUN */
+
 
 /* ===== T4 姿态检测 ===== */
 static uint8_t  s_mpu_state    = 0;   /* 1 = 初始化成功，允许采样 */
@@ -126,11 +151,22 @@ static void        T0_SetLed(uint8_t on);
 static void        T0_BlinkLoop(void);
 static key_event_t Key_Scan(void);
 static void        Pwm_SetPulse(uint8_t axis, uint16_t pulse_us);
+#if (APP_RUN_MODE == APP_MODE_CALIB)
 static void        Cal_Init(void);
 static void        Cal_ApplyAll(void);
 static void        Cal_Jog(int16_t delta_us);
 static void        Cal_NextAxis(void);
 static void        Cal_Loop(void);
+#endif
+#if (APP_RUN_MODE == APP_MODE_RUN)
+static void        Run_Init(void);
+static void        Run_Loop(void);
+static uint8_t     Run_SetAngle(uint8_t axis, int16_t angle_d01);
+static uint8_t     Run_StatusByte(void);
+static void        Run_PrintStatus(void);
+static void        Run_TestClamp(void);
+static void        Run_PrintAngle(const char *tag, int16_t angle_d01);
+#endif
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -187,6 +223,8 @@ int main(void)
    * 否则机构会停在断电前的位置，第一次动的时候不知道会甩到哪。 */
 #if (APP_RUN_MODE == APP_MODE_CALIB)
   Cal_Init();
+#elif (APP_RUN_MODE == APP_MODE_RUN)
+  Run_Init();
 #else
   for (uint8_t i = 0u; i < APP_JOINT_NUM; i++) {
     Pwm_SetPulse(i, g_app_joint[i].pulse_zero_us);
@@ -237,6 +275,8 @@ int main(void)
   {
 #if (APP_RUN_MODE == APP_MODE_CALIB)
     Cal_Loop();           /* T3 标定：短按 +50us / 中按 -50us / 长按切轴 */
+#elif (APP_RUN_MODE == APP_MODE_RUN)
+    Run_Loop();           /* T3 运行：回零、角度->脉宽、越界钳位、按键自测 */
 #endif
 
     /* T4: 每 100ms 采一次姿态，每 500ms 打印一行（打印太频繁会拖慢控制节拍） */
@@ -502,7 +542,13 @@ static void Pwm_SetPulse(uint8_t axis, uint16_t pulse_us)
  *    1. 一次只动一个关节，其他三个保持在零位不动 → 不会出现复合动作撞车；
  *    2. 每次只走 50us（约 4.5 度），走一步看一眼，顶住了马上退回来；
  *    3. 硬边界 500~2500us，就算手抖连按也不会把 2500us 以上的脉宽发出去。
+ *
+ *  整段用 #if 包起来：最终固件跑的是 RUN 模式，
+ *  留着这些函数却没人调用会触发 -Wunused-function，
+ *  而任务书 2.2 要求 -Wall -Wextra 零警告，所以按模式裁剪掉。
+ *  哪天要重测某个关节，把 APP_RUN_MODE 改回 APP_MODE_CALIB 即可。
  * ================================================================== */
+#if (APP_RUN_MODE == APP_MODE_CALIB)
 static void Cal_Init(void)
 {
   for (uint8_t i = 0u; i < APP_JOINT_NUM; i++) {
@@ -603,6 +649,228 @@ static void Cal_Loop(void)
     default:                                             break;
   }
 }
+#endif /* APP_RUN_MODE == APP_MODE_CALIB */
+
+/* ==================================================================
+ *  T3: 运行态
+ *
+ *  这一节只做三件事：
+ *    1. 上电把四个关节平滑送回零位（这段时间置状态位 bit1）；
+ *    2. 把「目标角」按标定表换算成脉宽，按 50Hz 刷到 PWM；
+ *    3. 目标角越界时按限位钳位，并置状态位 bit2。
+ *
+ *  T2 的多轴插补会替换第 2 步：那时不再「直接跳到目标」，
+ *  而是每隔 5ms 推进一次插补，脉宽一步步走过去。
+ * ================================================================== */
+#if (APP_RUN_MODE == APP_MODE_RUN)
+
+/* 打印一个 0.1° 整数角度，例如 -495 -> "-49.5"。
+ * 不用 printf 的 %f：newlib-nano 默认不链浮点格式化，引进来白占几 KB Flash。 */
+static void Run_PrintAngle(const char *tag, int16_t angle_d01)
+{
+  int32_t v  = (int32_t)angle_d01;
+  int32_t av = (v < 0) ? -v : v;
+
+  T0_Printf("%s%s%d.%d", tag, (v < 0) ? "-" : "", (int)(av / 10), (int)(av % 10));
+}
+
+/* 状态字节，位定义照抄任务书附件一 4.1：
+ *   bit0 手动/自动   bit1 回零中   bit2 故障(越界也算)   bit3 正在运动
+ *   bit4 I²C 失效    bit5 指令超时   bit6~7 保留（必须为 0） */
+static uint8_t Run_StatusByte(void)
+{
+  uint8_t st = 0u;
+  uint8_t i;
+
+  if (s_run_auto != 0u)   { st |= 0x01u; }
+  if (s_run_homing != 0u) { st |= 0x02u; }
+  for (i = 0u; i < APP_JOINT_NUM; i++) {
+    if (s_run_ovr[i] != 0u) { st |= 0x04u; break; }
+  }
+  if (s_mpu_fail >= 3u) { st |= 0x10u; }
+  return st;
+}
+
+/* 下发一个目标角。返回 1 表示这次命令越界、已被钳到限位上。
+ * 注意：这里只改「目标」，真正输出由 Run_Loop 的 50Hz 节拍统一刷新，
+ * 这样越界钳位和状态位就只有一个入口，不会出现两处逻辑打架。 */
+static uint8_t Run_SetAngle(uint8_t axis, int16_t angle_d01)
+{
+  int16_t c;
+
+  if (app_joint_is_valid(axis) == 0u) {
+    return 1u;
+  }
+  c = app_joint_clamp_angle(axis, angle_d01);   /* 双保险之一：先夹角度 */
+  s_run_tgt[axis] = c;
+
+  if (c != angle_d01) {
+    s_run_ovr[axis] = 1u;        /* 越界：按限位钳位，并置状态位 bit2 */
+    return 1u;
+  }
+  s_run_ovr[axis] = 0u;          /* 新目标回到范围内，清掉该轴越界标志 */
+  return 0u;
+}
+
+static void Run_Init(void)
+{
+  uint8_t i;
+  uint32_t now = HAL_GetTick();
+
+  for (i = 0u; i < APP_JOINT_NUM; i++) {
+    s_run_tgt[i] = 0;
+    s_run_act[i] = 0;
+    s_run_ovr[i] = 0u;
+    s_run_out[i] = RUN_HOME_FROM_US;   /* 先按中位输出，再平滑走到零位 */
+    Pwm_SetPulse(i, s_run_out[i]);
+  }
+  s_run_homing  = 1u;
+  s_run_home_ms = now;
+  s_run_tick_ms = now;
+  s_run_auto    = 0u;
+
+  T0_Printf("[T3] ===== 运行模式：上电回零 %ums =====\r\n", (unsigned)RUN_HOME_MS);
+  for (i = 0u; i < APP_JOINT_NUM; i++) {
+    const app_joint_cfg_t *c = &g_app_joint[i];
+    uint16_t span_a = (uint16_t)(c->angle_max_d01 - c->angle_min_d01);
+
+    T0_Printf("[T3] J%u %s 行程 %u~%uus 零位 %uus 可达 %u.%u度\r\n",
+              (unsigned)(i + 1u), c->name,
+              (unsigned)c->pulse_min_us, (unsigned)c->pulse_max_us,
+              (unsigned)c->pulse_zero_us,
+              (unsigned)(span_a / 10u), (unsigned)(span_a % 10u));
+  }
+}
+
+static void Run_PrintStatus(void)
+{
+  uint8_t i;
+
+  T0_Printf("[T3] 状态=0x%02X %s%s\r\n",
+            (unsigned)Run_StatusByte(),
+            (s_run_auto != 0u) ? "自动" : "手动",
+            (s_run_homing != 0u) ? " 回零中" : "");
+  for (i = 0u; i < APP_JOINT_NUM; i++) {
+    T0_Printf("[T3] J%u %s 目标 ", (unsigned)(i + 1u), g_app_joint[i].name);
+    Run_PrintAngle("", s_run_tgt[i]);
+    T0_Printf("度 实际 ");
+    Run_PrintAngle("", s_run_act[i]);
+    T0_Printf("度 脉宽 %uus%s\r\n", (unsigned)s_run_out[i],
+              (s_run_ovr[i] != 0u) ? " [越界已钳位]" : "");
+  }
+}
+
+/* 越界钳位自测（长按触发）。
+ * 只做「算」不做「动」：真让四轴去顶限位既伤舵机也没意义，
+ * 验收要证的其实是「越界目标不会变成越界脉宽」 —— 这纯属算术，
+ * 算一遍就能给出可复现的证据。 */
+static void Run_TestClamp(void)
+{
+  uint8_t i;
+  uint8_t bad = 0u;
+
+  T0_Printf("[T3] ===== 越界钳位自测（只算不发，不驱动舵机）=====\r\n");
+  for (i = 0u; i < APP_JOINT_NUM; i++) {
+    const app_joint_cfg_t *c = &g_app_joint[i];
+    int16_t  over_hi = (int16_t)(c->angle_max_d01 + 300);   /* 超上限 30° */
+    int16_t  over_lo = (int16_t)(c->angle_min_d01 - 300);   /* 超下限 30° */
+    uint16_t p_hi = app_joint_angle_to_pulse(i, over_hi);
+    uint16_t p_lo = app_joint_angle_to_pulse(i, over_lo);
+    uint8_t  ok   = 1u;
+
+    if (p_hi != c->pulse_max_us) { ok = 0u; }
+    if (p_lo != c->pulse_min_us) { ok = 0u; }
+
+    T0_Printf("[T3] J%u 超上限 ", (unsigned)(i + 1u));
+    Run_PrintAngle("", over_hi);
+    T0_Printf(" -> %uus (限 %uus) | 超下限 ", (unsigned)p_hi, (unsigned)c->pulse_max_us);
+    Run_PrintAngle("", over_lo);
+    T0_Printf(" -> %uus (限 %uus)  %s\r\n",
+              (unsigned)p_lo, (unsigned)c->pulse_min_us,
+              (ok != 0u) ? "OK" : "失败");
+    if (ok == 0u) {
+      bad = 1u;
+    }
+  }
+
+  /* 再验一遍状态位：下发越界目标 -> bit2 应置起来；紧接着发合法目标 -> bit2 应清掉。
+   * 两次调用都在同一个 20ms 刷新周期内完成，所以 PWM 不会真的被刷成限位值。 */
+  (void)Run_SetAngle(APP_JOINT_BASE,
+                     (int16_t)(g_app_joint[APP_JOINT_BASE].angle_max_d01 + 300));
+  {
+    uint8_t st_over = Run_StatusByte();
+
+    (void)Run_SetAngle(APP_JOINT_BASE, 0);
+    T0_Printf("[T3] 越界时状态=0x%02X (bit2=%u)，恢复后=0x%02X\r\n",
+              (unsigned)st_over, (unsigned)((st_over >> 2) & 1u),
+              (unsigned)Run_StatusByte());
+  }
+
+  T0_Printf("[T3] 自测结果：%s\r\n", (bad == 0u) ? "全部通过" : "有异常，检查标定表");
+}
+
+static void Run_Loop(void)
+{
+  uint32_t now = HAL_GetTick();
+  uint8_t  i;
+
+  /* ---- 阶段 1：上电回零（RUN_HOME_MS 内从 1500us 线性走到零位）---- */
+  if (s_run_homing != 0u) {
+    uint32_t el = now - s_run_home_ms;
+
+    if (el > RUN_HOME_MS) {
+      el = RUN_HOME_MS;
+    }
+    for (i = 0u; i < APP_JOINT_NUM; i++) {
+      int32_t from = (int32_t)RUN_HOME_FROM_US;
+      int32_t to   = (int32_t)g_app_joint[i].pulse_zero_us;
+      int32_t p    = from + (((to - from) * (int32_t)el) / (int32_t)RUN_HOME_MS);
+
+      s_run_out[i] = (uint16_t)p;
+      Pwm_SetPulse(i, s_run_out[i]);
+      s_run_act[i] = app_joint_pulse_to_angle(i, s_run_out[i]);
+    }
+    if (el >= RUN_HOME_MS) {
+      s_run_homing  = 0u;
+      s_run_tick_ms = now;
+      T0_Printf("[T3] 回零完成，状态=0x%02X\r\n", (unsigned)Run_StatusByte());
+    }
+    return;
+  }
+
+  /* ---- 阶段 2：按 50Hz 把目标角刷成脉宽 ---- */
+  if ((now - s_run_tick_ms) >= RUN_TICK_MS) {
+    s_run_tick_ms = now;
+    for (i = 0u; i < APP_JOINT_NUM; i++) {
+      uint16_t p = app_joint_angle_to_pulse(i, s_run_tgt[i]);   /* 双保险之二 */
+
+      if (p != s_run_out[i]) {
+        s_run_out[i] = p;
+        Pwm_SetPulse(i, p);
+      }
+      s_run_act[i] = app_joint_pulse_to_angle(i, s_run_out[i]);
+    }
+  }
+
+  /* ---- 阶段 3：按键 ---- */
+  switch (Key_Scan()) {
+    case KEY_EV_SHORT:
+      /* 翻转 LED：既保住 T0「按键能翻转 LED」这条判据，也给操作一个即时反馈 */
+      s_blink_en = (uint8_t)(!s_blink_en);
+      T0_SetLed(1u);
+      s_led_ms = now;
+      break;
+    case KEY_EV_MEDIUM:
+      Run_PrintStatus();
+      break;
+    case KEY_EV_LONG:
+      Run_TestClamp();
+      break;
+    default:
+      break;
+  }
+}
+#endif /* APP_RUN_MODE == APP_MODE_RUN */
 
 /* USER CODE END 4 */
 
