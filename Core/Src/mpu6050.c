@@ -45,7 +45,8 @@ static uint32_t s_i2c_hz = 400000u;
  * 不写死成常量，是因为传感器最终要装到小臂上，朝向取决于机械结构。 */
 static float   s_az_sign   = 1.0f;
 static int16_t s_az_mean   = 0;     /* 校准时测到的 az 平均值，用于上层打印 */
-static uint8_t s_pitch_ok  = 0u;    /* 校准时 Z 轴是否真的吃到重力，否则 pitch 不准 */
+static int16_t s_ay_mean   = 0;     /* 校准时测到的 ay 平均值，用来判断 Y 轴是否水平 */
+static uint8_t s_pitch_ok  = 0u;    /* 校准时 Y 轴是否大致水平，否则 pitch 不准 */
 
 /* 最近一次采样的合矢量，单位 0.001g（正常应接近 1000）。
  * 它偏离 1000 说明样本不可信，答辩演示时可以直接拿这个数字证明数据质量。 */
@@ -309,19 +310,37 @@ uint8_t mpu6050_calibrate(uint16_t samples)
     return 0u;
   }
 
-  s_ax_bias_g = ((float)sx / (float)n) / MPU_ACC_LSB_PER_G;
-  s_ay_bias_g = ((float)sy / (float)n) / MPU_ACC_LSB_PER_G;
-  s_gx_bias   = (int16_t)(gx / (int32_t)n);
-  s_gy_bias   = (int16_t)(gy / (int32_t)n);
-  s_gz_bias   = (int16_t)(gz / (int32_t)n);
+  s_az_mean = (int16_t)(sz / (int32_t)n);
+  s_ay_mean = (int16_t)(sy / (int32_t)n);
 
-  /* 顺手把安装方向测出来：静止时 az 的平均值就是重力在 Z 轴的投影，
-   * 为负说明模块是反着装的，翻正即可。
-   * |az| 太小说明校准时 Z 轴没对准重力（模块竖着），此时 pitch 没有意义，
-   * 记一个标志位让上层提示重新校准，而不是默默算出一个错的角。 */
-  s_az_mean  = (int16_t)(sz / (int32_t)n);
-  s_az_sign  = (s_az_mean < 0) ? -1.0f : 1.0f;
-  s_pitch_ok = (fabsf((float)s_az_mean / MPU_ACC_LSB_PER_G) > 0.5f) ? 1u : 0u;
+  /* 关键：X/Y 的均值只有在"传感器接近水平"时才等于零偏。
+   * 传感器装到机械臂上以后通常是斜的（本机大臂上约 65°），
+   * 这时 ax 的均值里有 0.8g 的真实重力分量，把它当零偏减掉，
+   * 算出来的合矢量就只剩 0.3~0.5g——表现就是 pitch 完全不可信。
+   * 所以先看 |az|：重力基本都压在 Z 轴上（>0.8g）才校 X/Y，否则一律不校。 */
+  if (fabsf((float)s_az_mean / MPU_ACC_LSB_PER_G) > 0.8f)
+  {
+    s_ax_bias_g = ((float)sx / (float)n) / MPU_ACC_LSB_PER_G;
+    s_ay_bias_g = ((float)sy / (float)n) / MPU_ACC_LSB_PER_G;
+  }
+  else
+  {
+    s_ax_bias_g = 0.0f;
+    s_ay_bias_g = 0.0f;
+  }
+
+  s_gx_bias = (int16_t)(gx / (int32_t)n);
+  s_gy_bias = (int16_t)(gy / (int32_t)n);
+  s_gz_bias = (int16_t)(gz / (int32_t)n);
+
+  /* 安装方向：静止时 az 为负说明模块反着装，翻正后 atan2 才不会跳到 ±180° */
+  s_az_sign = (s_az_mean < 0) ? -1.0f : 1.0f;
+
+  /* pitch 用的是 atan2(ax, az)，它假设"绕 Y 轴转、重力落在 X-Z 平面"，
+   * 也就是 Y 轴必须大致水平。倾斜安装没关系（重力照样在 X-Z 平面里），
+   * 但要是 Y 轴歪得厉害，重力就跑到 Y 上去了，这个公式就不成立。
+   * 所以判据看的是 |ay|，而不是之前那个"Z 轴有没有吃到重力"。 */
+  s_pitch_ok = (fabsf((float)s_ay_mean / MPU_ACC_LSB_PER_G) < 0.3f) ? 1u : 0u;
 
   return 1u;
 }

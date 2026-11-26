@@ -51,6 +51,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/app_profile.c
     Core/Src/app_motion.c    # 关节标定表 + 角度/脉宽映射（T1 / T3）
     Core/Src/mpu6050.c      # MPU6050/MPU6500 兼容驱动（T4）
+    Core/Src/protocol.c     # 上位机协议 V1.0 编解码（T5a / T5b 共用）
+    Core/Src/app_reporter.c # 状态上报调度：40Hz 定长帧、缓冲满丢最旧、不阻塞（T5a）
+    Core/Src/bsp_usb_cdc.c  # USB CDC 发送接口（USB 使能前是占位实现）
 )
 
 # Add include paths
