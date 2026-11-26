@@ -939,28 +939,40 @@ static void Run_DemoTick(uint32_t now)
 }
 
 /* ===================== T4 对比测试 =====================
- * 目的：证明「关节目标角」和「传感器实测倾角」是一致的（误差 ≤3°）。
- * 做法：肘固定回零位，只让肩动 +25° → -25° → 回零，
- *       每一拍停稳 600ms 后同时打印目标角和实测倾角。
- * 为什么只动肩：这台机械臂是小臂用平行四边形连杆的，肘转动时小臂
- *       反而基本保持水平（实测只变 3°），小臂的绝对倾角主要由肩决定。
+ * 目的：一是证明「关节目标角」与「实测倾角」一致（任务书要求误差 ≤3°），
+ *       二是用一次测试判定传感器到底贴在哪根连杆上。
+ * 做法：每一步只让一个关节动，其余全部钉在零位；动作到位后停稳再读数。
  * ======================================================= */
-static const int16_t k_t4_ang[3] = { 250, -250, 0 };   /* 肩目标角 0.1°（肩行程只有 ±29.3°）*/
+typedef struct {
+  uint8_t     axis;
+  int16_t     ang;
+  const char *name;
+} t4_step_t;
+
+static const t4_step_t k_t4[] = {
+  { APP_JOINT_SHLD,   250, "肩抬高" },
+  { APP_JOINT_SHLD,  -250, "肩压低" },
+  { APP_JOINT_ELBOW,  300, "肘伸出" },
+  { APP_JOINT_ELBOW, -300, "肘收回" },
+  { APP_JOINT_SHLD,     0, "回零"   },
+};
+#define T4_STEPS ((uint8_t)(sizeof(k_t4) / sizeof(k_t4[0])))
+
 static uint8_t  s_t4_run  = 0u;
 static uint8_t  s_t4_idx  = 0u;
 static uint32_t s_t4_hold = 0u;
-static uint32_t s_t4_done = 0u;   /* 动作刚结束的时刻，0=还在动 */
+static uint32_t s_t4_done = 0u;
 
 static void Run_T4PrintCompare(void)
 {
-  int16_t tgt = s_run_tgt[APP_JOINT_SHLD];
+  const t4_step_t *st = &k_t4[s_t4_idx];
+  int16_t tgt = s_run_tgt[st->axis];
   int16_t rel = Pitch_RelValue();
   int16_t err = (int16_t)(rel - tgt);
 
   if (err < 0) { err = (int16_t)(-err); }
-  Run_PrintAngle("[T4] 肩目标=", tgt);
-  Run_PrintAngle(" 实测倾角=", rel);
-  T0_Printf(" 误差=%d.%d度\r\n", (int)(err / 10), (int)(err % 10));
+  T0_Printf("[T4] %s：目标=%d 实测=%d 误差=%d (0.1deg)\r\n",
+            st->name, (int)tgt, (int)rel, (int)err);
 }
 
 static void Run_T4GoStep(uint8_t idx, uint32_t now)
@@ -969,13 +981,11 @@ static void Run_T4GoStep(uint8_t idx, uint32_t now)
   uint8_t i;
 
   for (i = 0u; i < APP_JOINT_NUM; i++) {
-    tgt[i]           = s_run_act[i];
-    s_run_tgt[i]     = s_run_act[i];
+    tgt[i]       = 0;                 /* 先把所有轴钉在零位 */
+    s_run_tgt[i] = 0;
   }
-  tgt[APP_JOINT_ELBOW]       = 0;
-  tgt[APP_JOINT_SHLD]        = k_t4_ang[idx];
-  s_run_tgt[APP_JOINT_ELBOW] = 0;
-  s_run_tgt[APP_JOINT_SHLD]  = k_t4_ang[idx];
+  tgt[k_t4[idx].axis]       = k_t4[idx].ang;
+  s_run_tgt[k_t4[idx].axis] = k_t4[idx].ang;
 
   app_motion_start(tgt, 900u, APP_PROFILE_SCURVE);
   s_t4_idx  = idx;
@@ -985,43 +995,41 @@ static void Run_T4GoStep(uint8_t idx, uint32_t now)
 
 static void Run_T4TestStart(void)
 {
-  if ((s_run_homing != 0u) || (app_motion_busy() != 0u)) {
-    T0_Printf("[T4] 忙（回零或动作中），稍后再按\r\n");
+  if ((s_run_homing != 0u) || (app_motion_busy() != 0u) || (s_t4_run != 0u)) {
+    T0_Printf("[T4] 忙，稍后再按\r\n");
     return;
   }
   if (s_pitch_ref_ok == 0u) {
-    T0_Printf("[T4] 没有安装零点（传感器没读到），先修 I2C 再做对比\r\n");
+    T0_Printf("[T4] 没有安装零点（没读到传感器），先修 I2C\r\n");
     return;
   }
   s_t4_run = 1u;
   Run_T4GoStep(0u, HAL_GetTick());
-  T0_Printf("[T4] 对比测试开始：肘钉在零位，肩 +25 -> -25 -> 回零\r\n");
+  T0_Printf("[T4] ===== 对比测试 %u 步 =====\r\n", (unsigned)T4_STEPS);
 }
 
 static void Run_T4Tick(uint32_t now)
 {
   if (s_t4_run == 0u) { return; }
 
-  /* 还在动：清掉“已到位”标记，等它停 */
-  if (app_motion_busy() != 0u) {
+  if (app_motion_busy() != 0u) {   /* 还在动 */
     s_t4_done = 0u;
     return;
   }
-  /* 刚停下的那一下记时间戳，从这里开始计时 */
-  if (s_t4_done == 0u) {
+  if (s_t4_done == 0u) {           /* 刚停下，开始计时 */
     s_t4_done = now;
     return;
   }
-  /* 停稳 800ms 再读数：舵机有回差、滤波器也要 400ms 才跟上，
-   * 太早读会读到“还在路上”的中间值，误差会假性变大。 */
-  if ((now - s_t4_done) < 800u) { return; }
+  if ((now - s_t4_done) < 800u) {  /* 停稳 800ms 再读 */
+    return;
+  }
   s_t4_done = 0u;
 
   Run_T4PrintCompare();
 
-  if (s_t4_idx >= 2u) {
+  if ((uint8_t)(s_t4_idx + 1u) >= T4_STEPS) {
     s_t4_run = 0u;
-    T0_Printf("[T4] 对比测试结束，状态=0x%02X\r\n", (unsigned)Run_StatusByte());
+    T0_Printf("[T4] ===== 测试结束，状态=0x%02X =====\r\n", (unsigned)Run_StatusByte());
     return;
   }
   Run_T4GoStep((uint8_t)(s_t4_idx + 1u), now);
