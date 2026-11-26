@@ -29,7 +29,10 @@
 #include <stdarg.h>
 #include <string.h>
 
-#include "mpu6050.h"   /* T4: 六轴姿态传感器（硬件 I2C，400kHz） */
+#include "mpu6050.h"
+#include "app_joint.h"
+#include "app_motion.h"
+#include "app_profile.h"   /* T4: 六轴姿态传感器（硬件 I2C，400kHz） */
 #include "app_joint.h" /* T1/T3: 关节标定表 + 角度/脉宽映射 */
 #include "app_motion.h" /* T2: 四轴联动插补（200Hz / 梯形 / S 曲线） */
 /* USER CODE END Includes */
@@ -128,6 +131,7 @@ static uint8_t  s_run_homing  = 1u;         /* 1 = 正在回零 */
 static uint32_t s_run_home_ms = 0;          /* 回零起始时刻 */
 static uint32_t s_run_tick_ms = 0;          /* 上次刷新输出的时刻 */
 static uint8_t  s_run_auto    = 0u;         /* 0=手动 1=自动（状态位 bit0） */
+static uint8_t  s_run_fault   = 0u;         /* 1 = I²C 失效安全态：停止输出（状态位 bit4|bit2） */
 
 /* T2 演示序列：短按按键跑一遍，答辩现场按一下就有一套连贯动作 */
 typedef struct {
@@ -155,6 +159,7 @@ static uint16_t s_demo_hold_ms  = 0u;   /* 当前这一步到位后要停多久 
 static uint32_t s_demo_hold_at  = 0u;   /* 停留开始的时刻 */
 
 #define RUN_TICK_MS       APP_MOTION_TICK_MS   /* 插补周期 5ms = 200Hz（任务书 ≥200Hz）*/
+#define MPU_FAIL_LIMIT    10u   /* 100ms × 10 = 1 秒，I²C 连续失败满 1 秒进安全态 */
 #define RUN_HOME_MS      600u      /* 上电回零时长 */
 #define RUN_HOME_FROM_US 1500u     /* 回零起点：舵机上电时的默认中位 */
 #endif /* APP_RUN_MODE == APP_MODE_RUN */
@@ -165,6 +170,8 @@ static uint8_t  s_mpu_state    = 0;   /* 1 = 初始化成功，允许采样 */
 static uint8_t  s_mpu_fail     = 0;   /* 连续失败次数，用于判定进入安全态 */
 static uint32_t s_mpu_ms       = 0;   /* 上次采样时刻 */
 static uint32_t s_mpu_print_ms = 0;   /* 上次打印时刻 */
+static int16_t  s_pitch_ref    = 0;   /* 回零姿态下的 pitch，当作安装零点 0.1° */
+static uint8_t  s_pitch_ref_ok = 0u;  /* 1 = 已记录安装零点 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -189,6 +196,7 @@ static void        Run_Init(void);
 static void        Run_Loop(void);
 static uint8_t     Run_SetAngle(uint8_t axis, int16_t angle_d01);
 static uint8_t     Run_StatusByte(void);
+static int16_t     Pitch_RelValue(void);
 static void        Run_PrintStatus(void);
 static void        Run_TestClamp(void);
 static void        Run_PrintAngle(const char *tag, int16_t angle_d01);
@@ -322,8 +330,9 @@ int main(void)
             const mpu6050_sample_t *s = mpu6050_last();
             s_mpu_print_ms = s_mpu_ms;
             /* pitch 用 0.1° 整数打印，和协议里的单位一致，省得心算小数 */
-            T0_Printf("[T4] pitch=%d(0.1deg) ax=%d ay=%d az=%d\r\n",
-                      (int)s->pitch_d01, (int)s->ax, (int)s->ay, (int)s->az);
+            T0_Printf("[T4] pitch=%d rel=%d(0.1deg) ax=%d ay=%d az=%d\r\n",
+                      (int)s->pitch_d01, (int)Pitch_RelValue(),
+                      (int)s->ax, (int)s->ay, (int)s->az);
           }
         }
       }
@@ -705,6 +714,23 @@ static void Run_PrintAngle(const char *tag, int16_t angle_d01)
 /* 状态字节，位定义照抄任务书附件一 4.1：
  *   bit0 手动/自动   bit1 回零中   bit2 故障(越界也算)   bit3 正在运动
  *   bit4 I²C 失效    bit5 指令超时   bit6~7 保留（必须为 0） */
+/* 相对倾角：当前 pitch 减去回零姿态记录的安装零点。
+ * 传感器以小臂上的任意角度装上时 pitch 会有一个固定偏置，
+ * 减掉它之后，读到的才是「小臂相对零位转了多少度」，能和关节角直接比。 */
+static int16_t Pitch_RelValue(void)
+{
+  const mpu6050_sample_t *s = mpu6050_last();
+  int32_t v;
+
+  if (s_pitch_ref_ok == 0u) {
+    return 0;
+  }
+  v = (int32_t)s->pitch_d01 - (int32_t)s_pitch_ref;
+  while (v > 1800)  { v -= 3600; }   /* atan2 在 ±180° 处会跳，先折回来 */
+  while (v < -1800) { v += 3600; }
+  return (int16_t)v;
+}
+
 static uint8_t Run_StatusByte(void)
 {
   uint8_t st = 0u;
@@ -715,7 +741,8 @@ static uint8_t Run_StatusByte(void)
   for (i = 0u; i < APP_JOINT_NUM; i++) {
     if (s_run_ovr[i] != 0u) { st |= 0x04u; break; }
   }
-  if (s_mpu_fail >= 3u) { st |= 0x10u; }
+  if (s_run_fault != 0u) { st |= 0x04u; }   /* I²C 失效安全态：按故障处理，置 bit2 */
+  if (s_mpu_fail >= MPU_FAIL_LIMIT) { st |= 0x10u; }
   return st;
 }
 
@@ -895,6 +922,80 @@ static void Run_DemoTick(uint32_t now)
   s_demo_hold_at = now;
 }
 
+/* ===================== T4 对比测试 =====================
+ * 目的：证明「关节目标角」和「传感器实测倾角」是一致的（误差 ≤3°）。
+ * 做法：肩固定回零位，只让肘动 +30° → -30° → 回零，
+ *       每一拍停稳 600ms 后同时打印目标角和实测倾角。
+ * 为什么只动肘：传感器贴在小臂上，肩一动小臂的绝对倾角就跟着变，
+ *       两者混在一起就说不清是谁贡献的；把肩钉死，倾角就只由肘决定。
+ * ======================================================= */
+static const int16_t k_t4_ang[3] = { 300, -300, 0 };   /* 肘目标角 0.1° */
+static uint8_t  s_t4_run  = 0u;
+static uint8_t  s_t4_idx  = 0u;
+static uint32_t s_t4_hold = 0u;
+
+static void Run_T4PrintCompare(void)
+{
+  int16_t tgt = s_run_tgt[APP_JOINT_ELBOW];
+  int16_t rel = Pitch_RelValue();
+  int16_t err = (int16_t)(rel - tgt);
+
+  if (err < 0) { err = (int16_t)(-err); }
+  Run_PrintAngle("[T4] 肘目标=", tgt);
+  Run_PrintAngle(" 实测倾角=", rel);
+  T0_Printf(" 误差=%d.%d度\r\n", (int)(err / 10), (int)(err % 10));
+}
+
+static void Run_T4GoStep(uint8_t idx, uint32_t now)
+{
+  int16_t tgt[APP_JOINT_NUM];
+  uint8_t i;
+
+  for (i = 0u; i < APP_JOINT_NUM; i++) {
+    tgt[i]           = s_run_act[i];
+    s_run_tgt[i]     = s_run_act[i];
+  }
+  tgt[APP_JOINT_SHLD]        = 0;
+  tgt[APP_JOINT_ELBOW]       = k_t4_ang[idx];
+  s_run_tgt[APP_JOINT_SHLD]  = 0;
+  s_run_tgt[APP_JOINT_ELBOW] = k_t4_ang[idx];
+
+  app_motion_start(tgt, 900u, APP_PROFILE_SCURVE);
+  s_t4_idx  = idx;
+  s_t4_hold = now;
+}
+
+static void Run_T4TestStart(void)
+{
+  if ((s_run_homing != 0u) || (app_motion_busy() != 0u)) {
+    T0_Printf("[T4] 忙（回零或动作中），稍后再按\r\n");
+    return;
+  }
+  if (s_pitch_ref_ok == 0u) {
+    T0_Printf("[T4] 没有安装零点（传感器没读到），先修 I2C 再做对比\r\n");
+    return;
+  }
+  s_t4_run = 1u;
+  Run_T4GoStep(0u, HAL_GetTick());
+  T0_Printf("[T4] 对比测试开始：肩钉在零位，肘 +30 -> -30 -> 回零\r\n");
+}
+
+static void Run_T4Tick(uint32_t now)
+{
+  if (s_t4_run == 0u) { return; }
+  if (app_motion_busy() != 0u) { return; }
+  if ((now - s_t4_hold) < 600u) { return; }
+
+  Run_T4PrintCompare();
+
+  if (s_t4_idx >= 2u) {
+    s_t4_run = 0u;
+    T0_Printf("[T4] 对比测试结束，状态=0x%02X\r\n", (unsigned)Run_StatusByte());
+    return;
+  }
+  Run_T4GoStep((uint8_t)(s_t4_idx + 1u), now);
+}
+
 static void Run_Loop(void)
 {
   uint32_t now = HAL_GetTick();
@@ -920,15 +1021,42 @@ static void Run_Loop(void)
       s_run_homing  = 0u;
       s_run_tick_ms = now;
       app_motion_reset(s_run_act);      /* 回零后的姿态就是插补起点 */
+      /* T4：把回零姿态下的 pitch 记成安装零点。传感器装在小臂上时它是斜的，
+       * 但“相对零位的倾角”才是能和关节目标角对比的量。 */
+      if (s_mpu_state != 0u) {
+        const mpu6050_sample_t *m = mpu6050_last();
+        s_pitch_ref    = m->pitch_d01;
+        s_pitch_ref_ok = 1u;
+        T0_Printf("[T4] 安装零点：pitch_raw=%d(0.1deg)，之后打印的是相对倾角\r\n",
+                  (int)s_pitch_ref);
+      } else {
+        s_pitch_ref_ok = 0u;
+      }
       T0_Printf("[T3] 回零完成，状态=0x%02X\r\n", (unsigned)Run_StatusByte());
     }
     return;
   }
 
+  /* ---- T4 安全态：I²C 连续失败满 1 秒（10 次 × 100ms）就停止运动 ----
+   * 判据要求“1 秒内停止运动并置 bit4|bit2”，这里停止下发新脉宽，
+   * 舵机会停在最后一个位置；重新接好后自动解除，可以继续动作。 */
+  if ((s_mpu_state != 0u) && (s_mpu_fail >= MPU_FAIL_LIMIT)) {
+    if (s_run_fault == 0u) {
+      s_run_fault = 1u;
+      T0_Printf("[T4] I2C 失效满 1 秒：已停止运动，状态位 bit4|bit2\r\n");
+    }
+  } else if (s_run_fault != 0u) {
+    s_run_fault = 0u;
+    T0_Printf("[T4] I2C 已恢复：解除安全态，可继续动作\r\n");
+  }
+
   /* ---- 阶段 2：200Hz 插补 ----
    * 每 5ms 推一拍：app_motion_tick 按速度曲线算出这一拍的角度，
    * 再由 app_joint 换成脉宽。四轴共用同一个进度，所以同起同停。 */
-  if ((now - s_run_tick_ms) >= RUN_TICK_MS) {
+  if ((s_run_fault != 0u) && (now - s_run_tick_ms) >= RUN_TICK_MS) {
+    s_run_tick_ms = now;      /* 安全态：只维持时间基准，不下发新脉宽 */
+  }
+  if ((s_run_fault == 0u) && ((now - s_run_tick_ms) >= RUN_TICK_MS)) {
     uint32_t dt = now - s_run_tick_ms;
 
     s_run_tick_ms = now;
@@ -951,6 +1079,9 @@ static void Run_Loop(void)
   /* ---- 阶段 2b：演示序列推进 ---- */
   Run_DemoTick(now);
 
+  /* ---- 阶段 2c：T4 对比测试推进 ---- */
+  Run_T4Tick(now);
+
   /* ---- 阶段 3：按键 ---- */
   switch (Key_Scan()) {
     case KEY_EV_SHORT:
@@ -962,6 +1093,7 @@ static void Run_Loop(void)
       break;
     case KEY_EV_MEDIUM:
       Run_PrintStatus();
+      Run_T4TestStart();      /* 再跑一遍「目标角 vs 实测倾角」对比 */
       break;
     case KEY_EV_LONG:
       Run_TestClamp();
