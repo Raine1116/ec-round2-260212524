@@ -26,4 +26,19 @@ uint8_t bsp_usb_cdc_send(const uint8_t *data, uint16_t len);
 /** @brief  因为底层忙而被丢弃的字节数（用于答辩时证明"不阻塞控制节拍"） */
 uint32_t bsp_usb_cdc_drop_count(void);
 
+/**
+  * @brief  USB 中断里调用：把收到的字节塞进接收环形缓冲
+  * @note   中断里只做"搬字节"，解析放在主循环，绝不能在这里解析或发送。
+  */
+void bsp_usb_cdc_rx_isr(const uint8_t *data, uint32_t len);
+
+/**
+  * @brief  主循环调用：取出一段收到的字节
+  * @retval 实际取到的字节数，0 表示没有新数据
+  */
+uint32_t bsp_usb_cdc_read(uint8_t *out, uint32_t max_len);
+
+/** @brief  接收缓冲满导致丢弃的字节数 */
+uint32_t bsp_usb_cdc_rx_overflow(void);
+
 #endif /* BSP_USB_CDC_H */

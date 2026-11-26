@@ -21,6 +21,7 @@
 #include "i2c.h"
 #include "tim.h"
 #include "usart.h"
+#include "usb_device.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
@@ -35,6 +36,9 @@
 #include "app_profile.h"   /* T4: 六轴姿态传感器（硬件 I2C，400kHz） */
 #include "app_joint.h" /* T1/T3: 关节标定表 + 角度/脉宽映射 */
 #include "app_motion.h" /* T2: 四轴联动插补（200Hz / 梯形 / S 曲线） */
+#include "app_link.h"    /* T5a: 上位机链路层（收帧 / 分发 / 判超时） */
+#include "app_reporter.h"/* T5a: 40Hz 状态上报调度 */
+#include "bsp_usb_cdc.h" /* T5a: USB CDC 收发 */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -132,6 +136,8 @@ static uint32_t s_run_home_ms = 0;          /* 回零起始时刻 */
 static uint32_t s_run_tick_ms = 0;          /* 上次刷新输出的时刻 */
 static uint8_t  s_run_auto    = 0u;         /* 0=手动 1=自动（状态位 bit0） */
 static uint8_t  s_run_fault   = 0u;         /* 1 = I²C 失效安全态：停止输出（状态位 bit4|bit2） */
+static uint8_t  s_run_estop   = 0u;         /* 1 = 上位机急停：只能由 0x21 模式=3 清除 */
+static uint32_t s_link_probe_ms = 0u;       /* USB 插拔检测节拍 */
 
 /* T2 演示序列：短按按键跑一遍，答辩现场按一下就有一套连贯动作 */
 typedef struct {
@@ -244,6 +250,7 @@ int main(void)
   MX_USART1_UART_Init();
   MX_I2C1_Init();
   MX_TIM3_Init();
+  MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
   T0_SelfTest();          /* T0: 串口打印工程名 / 系统时钟 / 复位原因 */
 
@@ -368,6 +375,7 @@ void SystemClock_Config(void)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
 
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
@@ -394,6 +402,12 @@ void SystemClock_Config(void)
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
   if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_USB;
+  PeriphClkInit.UsbClockSelection = RCC_USBCLKSOURCE_PLL;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
   {
     Error_Handler();
   }
@@ -758,7 +772,13 @@ static uint8_t Run_StatusByte(void)
     if (s_run_ovr[i] != 0u) { st |= 0x04u; break; }
   }
   if (s_run_fault != 0u) { st |= 0x04u; }   /* I²C 失效安全态：按故障处理，置 bit2 */
+  if (s_run_estop != 0u) { st |= 0x04u; }   /* 急停：同样是故障态，但要显式清除 */
   if (s_mpu_fail >= MPU_FAIL_LIMIT) { st |= 0x10u; }
+  {
+    /* bit5：连续 3 秒没收到目标角或心跳 —— 保持当前姿态，只置位不动作 */
+    const app_link_t *lk = app_link_get();
+    if ((lk->timeout_tgt != 0u) || (lk->timeout_hb != 0u)) { st |= 0x20u; }
+  }
   return st;
 }
 
@@ -820,6 +840,13 @@ static void Run_Init(void)
   s_demo_hold_at = 0u;
   T0_Printf("[T2] 插补周期 %ums (%uHz)，短按按键跑一遍演示动作\r\n",
             (unsigned)RUN_TICK_MS, (unsigned)(1000u / RUN_TICK_MS));
+
+  /* T5a：链路层与上报层 */
+  app_link_init();
+  app_reporter_init();
+  s_run_estop    = 0u;
+  s_link_probe_ms = now;
+  T0_Printf("[T5a] 协议 v1.0 就绪：CDC 40Hz 上报 / 0x20 目标角 / 0x21 模式 / 0x22 急停 / 0x23 心跳\r\n");
 }
 
 static void Run_PrintStatus(void)
@@ -1035,6 +1062,92 @@ static void Run_T4Tick(uint32_t now)
   Run_T4GoStep((uint8_t)(s_t4_idx + 1u), now);
 }
 
+/* T5a：链路处理 —— 收帧、执行命令、周期上报。
+ * USB 中断只把字节搬进环形缓冲，真正解析和执行都在这里（主循环），
+ * 所以 USB 再怎么忙也不会把 200Hz 的插补节拍拖慢。 */
+static void Run_LinkTick(uint32_t now)
+{
+  uint8_t     buf[32];
+  uint32_t    n;
+  app_link_t *lk = app_link_get();
+  uint8_t     i;
+
+  /* ---- 1) 收：把环形缓冲里的字节喂给解析器 ---- */
+  while ((n = bsp_usb_cdc_read(buf, (uint32_t)sizeof(buf))) > 0u) {
+    app_link_rx(buf, n);
+  }
+  app_link_tick(now);
+
+  /* ---- 2) 急停：立即停输出进故障态，只有 0x21 模式=3 才能解除 ---- */
+  if (lk->has_estop != 0u) {
+    lk->has_estop = 0u;
+    s_run_estop   = 1u;
+    s_demo_run    = 0u;
+    s_t4_run      = 0u;
+    app_motion_reset(s_run_act);          /* 停在当前姿态，不走减速 */
+    T0_Printf("[T5a] 收到急停 0x22：已停止输出，状态=0x%02X\r\n", (unsigned)Run_StatusByte());
+  }
+
+  /* ---- 3) 模式切换 ---- */
+  if (lk->has_mode != 0u) {
+    lk->has_mode = 0u;
+    switch (lk->mode) {
+      case 0u:                            /* 手动 */
+        s_run_auto = 0u;
+        T0_Printf("[T5a] 模式=手动\r\n");
+        break;
+      case 1u:                            /* 自动 */
+        s_run_auto = 1u;
+        T0_Printf("[T5a] 模式=自动\r\n");
+        break;
+      case 2u:                            /* 回零 */
+        s_run_estop   = 0u;
+        s_run_homing  = 1u;
+        s_run_home_ms = now;
+        s_demo_run    = 0u;
+        s_t4_run      = 0u;
+        T0_Printf("[T5a] 模式=回零\r\n");
+        break;
+      case 3u:                            /* 清故障 */
+        s_run_estop = 0u;
+        s_run_fault = 0u;
+        for (i = 0u; i < APP_JOINT_NUM; i++) { s_run_ovr[i] = 0u; }
+        T0_Printf("[T5a] 模式=清故障，状态=0x%02X\r\n", (unsigned)Run_StatusByte());
+        break;
+      default:
+        break;
+    }
+  }
+
+  /* ---- 4) 目标角 0x20 ---- */
+  if (lk->has_target != 0u) {
+    lk->has_target = 0u;
+
+    if ((s_run_estop == 0u) && (s_run_homing == 0u)) {
+      uint8_t over = 0u;
+
+      for (i = 0u; i < APP_JOINT_NUM; i++) {
+        over = (uint8_t)(over | Run_SetAngle(i, lk->tgt_d01[i]));  /* 越界钳位 + 置 bit2 */
+      }
+      /* dur_ms 传 0 就让插补层按最大速度自己估时长 */
+      (void)app_motion_start(s_run_tgt, (uint32_t)lk->dur_ms, lk->profile);
+
+      if (over != 0u) {
+        T0_Printf("[T5a] 目标越界已钳位，状态=0x%02X\r\n", (unsigned)Run_StatusByte());
+      }
+    }
+  }
+
+  /* ---- 5) 上报：40Hz 定长状态帧 ---- */
+  {
+    const mpu6050_sample_t *m = mpu6050_last();
+    int16_t pitch = (s_pitch_filt_ok != 0u) ? s_pitch_filt : m->pitch_d01;
+
+    app_reporter_report(now, s_run_act, s_run_tgt, pitch, Run_StatusByte());
+    app_reporter_flush();      /* 发不出去就留在队列里，不阻塞 */
+  }
+}
+
 static void Run_Loop(void)
 {
   uint32_t now = HAL_GetTick();
@@ -1089,13 +1202,16 @@ static void Run_Loop(void)
     T0_Printf("[T4] I2C 已恢复：解除安全态，可继续动作\r\n");
   }
 
-  /* ---- 阶段 2：200Hz 插补 ----
+  /* ---- 阶段 1b：上位机链路（收帧 / 执行命令 / 40Hz 上报） ---- */
+  Run_LinkTick(now);
+
+  /* ---- 阶段 2：200Hz 插补 ——
    * 每 5ms 推一拍：app_motion_tick 按速度曲线算出这一拍的角度，
    * 再由 app_joint 换成脉宽。四轴共用同一个进度，所以同起同停。 */
-  if ((s_run_fault != 0u) && (now - s_run_tick_ms) >= RUN_TICK_MS) {
+  if (((s_run_fault != 0u) || (s_run_estop != 0u)) && ((now - s_run_tick_ms) >= RUN_TICK_MS)) {
     s_run_tick_ms = now;      /* 安全态：只维持时间基准，不下发新脉宽 */
   }
-  if ((s_run_fault == 0u) && ((now - s_run_tick_ms) >= RUN_TICK_MS)) {
+  if ((s_run_fault == 0u) && (s_run_estop == 0u) && ((now - s_run_tick_ms) >= RUN_TICK_MS)) {
     uint32_t dt = now - s_run_tick_ms;
 
     s_run_tick_ms = now;
