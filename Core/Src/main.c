@@ -971,8 +971,8 @@ static void Run_T4PrintCompare(void)
   int16_t err = (int16_t)(rel - tgt);
 
   if (err < 0) { err = (int16_t)(-err); }
-  T0_Printf("[T4] %s：目标=%d 实测=%d 误差=%d (0.1deg)\r\n",
-            st->name, (int)tgt, (int)rel, (int)err);
+  T0_Printf("[T4] %s：目标=%d 实测=%d 误差=%d (0.1deg) |a|=%dmg\r\n",
+            st->name, (int)tgt, (int)rel, (int)err, (int)mpu6050_mag_mg());
 }
 
 static void Run_T4GoStep(uint8_t idx, uint32_t now)

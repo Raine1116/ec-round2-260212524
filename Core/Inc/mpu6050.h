@@ -78,4 +78,7 @@ int16_t mpu6050_az_mean(void);
 /** @brief  pitch 是否可信：校准时 Z 轴没吃到重力时返回 0 */
 uint8_t mpu6050_pitch_valid(void);
 
+/** @brief  最近一次采样的加速度合矢量，单位 0.001g（正常应接近 1000，偏离说明样本不可信） */
+int16_t mpu6050_mag_mg(void);
+
 #endif /* MPU6050_H */

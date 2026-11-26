@@ -27,6 +27,7 @@
 #define MPU_TIMEOUT_MS       10u           /* 单次 I2C 传输超时：400kHz 下 14 字节约 0.35ms */
 #define MPU_ACC_LSB_PER_G    16384.0f      /* ±2g 量程：16384 LSB = 1g */
 #define MPU_RAD_TO_DEG       57.29578f
+#define MPU_ACC_1G_M2        (268435456LL) /* 16384²：合矢量平方的"标准值"，用来筛坏样本 */
 
 static mpu6050_sample_t s_sample;
 
@@ -45,6 +46,10 @@ static uint32_t s_i2c_hz = 400000u;
 static float   s_az_sign   = 1.0f;
 static int16_t s_az_mean   = 0;     /* 校准时测到的 az 平均值，用于上层打印 */
 static uint8_t s_pitch_ok  = 0u;    /* 校准时 Z 轴是否真的吃到重力，否则 pitch 不准 */
+
+/* 最近一次采样的合矢量，单位 0.001g（正常应接近 1000）。
+ * 它偏离 1000 说明样本不可信，答辩演示时可以直接拿这个数字证明数据质量。 */
+static int16_t s_mag_mg = 0;
 
 /* HAL 的 I2C 接口要的是"7 位地址左移一位"的形式 */
 static uint16_t mpu_hal_addr(void)
@@ -212,12 +217,48 @@ uint8_t mpu6050_init(void)
 uint8_t mpu6050_update(void)
 {
   mpu6050_sample_t raw;
+  mpu6050_sample_t best;
+  int64_t best_err = 0;
+  int64_t best_m2  = 0;
+  uint8_t got = 0u;
   float ax, az, pitch_deg;
 
-  if (mpu_read_raw(&raw) == 0u)
+  /* 连读 3 次，挑"合矢量最接近 1g"的那一拍。
+   * 加速度计的合矢量在任何姿态下都必须等于 1g（16384），
+   * 所以偏离 1g 的样本一定是坏的（I²C 误码、线太长被舵机干扰、或者正好在抖）。
+   * 传感器装到机械臂上以后线挨着舵机走，400kHz 下偶发误码会让 az 在 1000~8000 之间乱跳，
+   * 这里做一次"三选一"就能把坏样本挡掉，不用改总线速度。 */
+  for (uint8_t i = 0u; i < 3u; i++)
+  {
+    mpu6050_sample_t r;
+    int64_t m2;
+    int64_t err;
+
+    if (mpu_read_raw(&r) == 0u)
+    {
+      continue;
+    }
+
+    m2  = (int64_t)r.ax * r.ax + (int64_t)r.ay * r.ay + (int64_t)r.az * r.az;
+    err = m2 - MPU_ACC_1G_M2;
+    if (err < 0) { err = -err; }
+
+    if ((got == 0u) || (err < best_err))
+    {
+      best     = r;
+      best_err = err;
+      best_m2  = m2;
+      got      = 1u;
+    }
+  }
+
+  if (got == 0u)
   {
     return 0u;
   }
+
+  raw = best;
+  s_mag_mg = (int16_t)(sqrtf((float)best_m2) / MPU_ACC_LSB_PER_G * 1000.0f);
 
   /* 扣掉零偏后的值才是"真实读数" */
   s_sample.ax = (int16_t)((float)raw.ax - s_ax_bias_g * MPU_ACC_LSB_PER_G);
@@ -303,4 +344,9 @@ int16_t mpu6050_az_mean(void)
 uint8_t mpu6050_pitch_valid(void)
 {
   return s_pitch_ok;
+}
+
+int16_t mpu6050_mag_mg(void)
+{
+  return s_mag_mg;
 }
