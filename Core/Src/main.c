@@ -924,24 +924,24 @@ static void Run_DemoTick(uint32_t now)
 
 /* ===================== T4 对比测试 =====================
  * 目的：证明「关节目标角」和「传感器实测倾角」是一致的（误差 ≤3°）。
- * 做法：肩固定回零位，只让肘动 +30° → -30° → 回零，
+ * 做法：肘固定回零位，只让肩动 +25° → -25° → 回零，
  *       每一拍停稳 600ms 后同时打印目标角和实测倾角。
- * 为什么只动肘：传感器贴在小臂上，肩一动小臂的绝对倾角就跟着变，
- *       两者混在一起就说不清是谁贡献的；把肩钉死，倾角就只由肘决定。
+ * 为什么只动肩：这台机械臂是小臂用平行四边形连杆的，肘转动时小臂
+ *       反而基本保持水平（实测只变 3°），小臂的绝对倾角主要由肩决定。
  * ======================================================= */
-static const int16_t k_t4_ang[3] = { 300, -300, 0 };   /* 肘目标角 0.1° */
+static const int16_t k_t4_ang[3] = { 250, -250, 0 };   /* 肩目标角 0.1°（肩行程只有 ±29.3°）*/
 static uint8_t  s_t4_run  = 0u;
 static uint8_t  s_t4_idx  = 0u;
 static uint32_t s_t4_hold = 0u;
 
 static void Run_T4PrintCompare(void)
 {
-  int16_t tgt = s_run_tgt[APP_JOINT_ELBOW];
+  int16_t tgt = s_run_tgt[APP_JOINT_SHLD];
   int16_t rel = Pitch_RelValue();
   int16_t err = (int16_t)(rel - tgt);
 
   if (err < 0) { err = (int16_t)(-err); }
-  Run_PrintAngle("[T4] 肘目标=", tgt);
+  Run_PrintAngle("[T4] 肩目标=", tgt);
   Run_PrintAngle(" 实测倾角=", rel);
   T0_Printf(" 误差=%d.%d度\r\n", (int)(err / 10), (int)(err % 10));
 }
@@ -955,10 +955,10 @@ static void Run_T4GoStep(uint8_t idx, uint32_t now)
     tgt[i]           = s_run_act[i];
     s_run_tgt[i]     = s_run_act[i];
   }
-  tgt[APP_JOINT_SHLD]        = 0;
-  tgt[APP_JOINT_ELBOW]       = k_t4_ang[idx];
-  s_run_tgt[APP_JOINT_SHLD]  = 0;
-  s_run_tgt[APP_JOINT_ELBOW] = k_t4_ang[idx];
+  tgt[APP_JOINT_ELBOW]       = 0;
+  tgt[APP_JOINT_SHLD]        = k_t4_ang[idx];
+  s_run_tgt[APP_JOINT_ELBOW] = 0;
+  s_run_tgt[APP_JOINT_SHLD]  = k_t4_ang[idx];
 
   app_motion_start(tgt, 900u, APP_PROFILE_SCURVE);
   s_t4_idx  = idx;
@@ -977,7 +977,7 @@ static void Run_T4TestStart(void)
   }
   s_t4_run = 1u;
   Run_T4GoStep(0u, HAL_GetTick());
-  T0_Printf("[T4] 对比测试开始：肩钉在零位，肘 +30 -> -30 -> 回零\r\n");
+  T0_Printf("[T4] 对比测试开始：肘钉在零位，肩 +25 -> -25 -> 回零\r\n");
 }
 
 static void Run_T4Tick(uint32_t now)
