@@ -177,6 +177,7 @@ static uint8_t  s_mpu_fail     = 0;   /* 连续失败次数，用于判定进入
 static uint32_t s_mpu_ms       = 0;   /* 上次采样时刻 */
 static uint32_t s_mpu_print_ms = 0;   /* 上次打印时刻 */
 static int16_t  s_pitch_ref    = 0;   /* 回零姿态下的 pitch，当作安装零点 0.1° */
+static int16_t  s_pitch_y_ref  = 0;   /* 同一时刻的 atan2(ay,az) 路，诊断用 */
 static uint8_t  s_pitch_ref_ok = 0u;  /* 1 = 已记录安装零点 */
 static int16_t  s_pitch_filt   = 0;   /* 一阶低通后的 pitch 0.1° */
 static uint8_t  s_pitch_filt_ok = 0u; /* 1 = 滤波器已初始化 */
@@ -998,8 +999,17 @@ static void Run_T4PrintCompare(void)
   int16_t err = (int16_t)(rel - tgt);
 
   if (err < 0) { err = (int16_t)(-err); }
-  T0_Printf("[T4] %s：目标=%d 实测=%d 误差=%d (0.1deg) |a|=%dmg\r\n",
-            st->name, (int)tgt, (int)rel, (int)err, (int)mpu6050_mag_mg());
+  /* 同时打印两路俯仰角：
+   *   rel  = atan2(ax, az)，主用的那一路
+   *   py   = atan2(ay, az)，诊断用
+   * 手抬大臂时哪一路跟着变，就说明模块的敏感轴是哪一根；
+   * 两路都几乎不变 = 模块贴在了一块不转的板上（并联四杆的中间板）。 */
+  T0_Printf("[T4] %s：目标=%d py_rel=%d 误差=%d (0.1deg) |a|=%dmg\r\n",
+            st->name, (int)tgt,
+            (int)(mpu6050_pitch_y_d01() - s_pitch_y_ref),
+            (int)err, (int)mpu6050_mag_mg());
+  T0_Printf("[T4]    ax_rel=%d  py_rel=%d  (哪个跟着动，哪个才是真敏感轴)\r\n",
+            (int)rel, (int)(mpu6050_pitch_y_d01() - s_pitch_y_ref));
 }
 
 static void Run_T4GoStep(uint8_t idx, uint32_t now)
@@ -1178,6 +1188,7 @@ static void Run_Loop(void)
       if (s_mpu_state != 0u) {
         const mpu6050_sample_t *m = mpu6050_last();
         s_pitch_ref    = (s_pitch_filt_ok != 0u) ? s_pitch_filt : m->pitch_d01;
+        s_pitch_y_ref  = mpu6050_pitch_y_d01();   /* 诊断路的同姿态基准 */
         s_pitch_ref_ok = 1u;
         T0_Printf("[T4] 安装零点：pitch_raw=%d(0.1deg)，之后打印的是相对倾角\r\n",
                   (int)s_pitch_ref);

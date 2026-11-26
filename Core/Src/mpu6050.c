@@ -52,6 +52,12 @@ static uint8_t s_pitch_ok  = 0u;    /* 校准时 Y 轴是否大致水平，否�
  * 它偏离 1000 说明样本不可信，答辩演示时可以直接拿这个数字证明数据质量。 */
 static int16_t s_mag_mg = 0;
 
+/* 诊断用：另外一路俯仰角 = atan2(ay, az)。
+ * pitch 用的是 atan2(ax, az)，它只在"绕 Y 轴转"时才有 1:1 响应；
+ * 如果模块装歪了、敏感轴其实是 X，那只有这一路会跟手。
+ * 两路同时打印，手抬一下大臂看哪个跟着变，就能一步定位装没装对。 */
+static int16_t s_pitch_y_d01 = 0;
+
 /* HAL 的 I2C 接口要的是"7 位地址左移一位"的形式 */
 static uint16_t mpu_hal_addr(void)
 {
@@ -222,7 +228,7 @@ uint8_t mpu6050_update(void)
   int64_t best_err = 0;
   int64_t best_m2  = 0;
   uint8_t got = 0u;
-  float ax, az, pitch_deg;
+  float ax, ay, az, pitch_deg, pitch_y_deg;
 
   /* 连读 3 次，挑"合矢量最接近 1g"的那一拍。
    * 加速度计的合矢量在任何姿态下都必须等于 1g（16384），
@@ -278,6 +284,12 @@ uint8_t mpu6050_update(void)
    * 用 atan2f 而不是 atanf：az 接近 0 时不会除零，且能区分正负象限。 */
   pitch_deg = atan2f(ax, az) * MPU_RAD_TO_DEG;
   s_sample.pitch_d01 = (int16_t)(pitch_deg * 10.0f);  /* 转成 0.1°，与协议单位一致 */
+
+  /* 诊断用：另一路 = atan2(ay, az)。两者只有一个是"真"的俯仰角，
+   * 取决于模块哪根轴与关节转轴平行。上层把两路一起打印，一眼就能看出。 */
+  ay = (float)s_sample.ay / MPU_ACC_LSB_PER_G;
+  pitch_y_deg  = atan2f(ay, az) * MPU_RAD_TO_DEG;
+  s_pitch_y_d01 = (int16_t)(pitch_y_deg * 10.0f);
 
   return 1u;
 }
@@ -363,6 +375,13 @@ int16_t mpu6050_az_mean(void)
 uint8_t mpu6050_pitch_valid(void)
 {
   return s_pitch_ok;
+}
+
+/* 诊断接口：atan2(ay, az) 算出的另一路俯仰角（0.1°）。
+ * 主用 pitch 是 atan2(ax, az)；两路一起看就能判断模块的敏感轴到底是哪一根。 */
+int16_t mpu6050_pitch_y_d01(void)
+{
+  return s_pitch_y_d01;
 }
 
 int16_t mpu6050_mag_mg(void)

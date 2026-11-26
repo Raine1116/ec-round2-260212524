@@ -80,5 +80,7 @@ uint8_t mpu6050_pitch_valid(void);
 
 /** @brief  最近一次采样的加速度合矢量，单位 0.001g（正常应接近 1000，偏离说明样本不可信） */
 int16_t mpu6050_mag_mg(void);
+/* 诊断用：atan2(ay, az) 算出的另一路俯仰角（0.1°），用来判断敏感轴装对没有 */
+int16_t mpu6050_pitch_y_d01(void);
 
 #endif /* MPU6050_H */
