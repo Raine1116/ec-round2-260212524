@@ -147,7 +147,12 @@ int16_t app_profile_lerp(int16_t start_d01, int16_t tgt_d01, uint16_t pm)
         return tgt_d01;             /* 端点直接返回目标，避免取整留下 1 个单位的偏差 */
     }
 
+    /* 注意这里**故意不做四舍五入**，而是向起点方向截断：
+     * 如果四舍五入，行程小的轴（比如夹爪只有 5°、span=50）在 pm=990 时
+     * 50*990/1000 = 49.5，带 +500 的写法会算成 50 —— 提前一拍"到位"，
+     * 于是四轴到位时刻出现几十毫秒的差（实测 47.9ms），T2 判据会被误判。
+     * 截断后只会在最后 pm>=1000 那一拍才等于目标，四轴严格同一拍到位；
+     * 代价是运动途中最多落后 1 个 LSB（0.1°），可忽略。 */
     return (int16_t)((int32_t)start_d01 +
-                     (span * (int32_t)pm + (int32_t)(APP_PROFILE_FULL / 2u)) /
-                     (int32_t)APP_PROFILE_FULL);
+                     (span * (int32_t)pm) / (int32_t)APP_PROFILE_FULL);
 }
