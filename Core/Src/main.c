@@ -172,6 +172,8 @@ static uint32_t s_mpu_ms       = 0;   /* 上次采样时刻 */
 static uint32_t s_mpu_print_ms = 0;   /* 上次打印时刻 */
 static int16_t  s_pitch_ref    = 0;   /* 回零姿态下的 pitch，当作安装零点 0.1° */
 static uint8_t  s_pitch_ref_ok = 0u;  /* 1 = 已记录安装零点 */
+static int16_t  s_pitch_filt   = 0;   /* 一阶低通后的 pitch 0.1° */
+static uint8_t  s_pitch_filt_ok = 0u; /* 1 = 滤波器已初始化 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -326,12 +328,24 @@ int main(void)
           }
         } else {
           s_mpu_fail = 0u;
+          /* 一阶低通：机械臂一动，加速度会被当成重力，pitch 会瞬间跳几十度。
+           * 取 1/4 权重平滑，约 4 拍（400ms）跟上真实变化，抖动压掉大半。 */
+          {
+            int16_t raw = mpu6050_last()->pitch_d01;
+            if (s_pitch_filt_ok == 0u) {
+              s_pitch_filt    = raw;
+              s_pitch_filt_ok = 1u;
+            } else {
+              s_pitch_filt = (int16_t)((int32_t)s_pitch_filt
+                                       + (((int32_t)raw - (int32_t)s_pitch_filt) / 4));
+            }
+          }
           if ((s_mpu_ms - s_mpu_print_ms) >= T4_PRINT_MS) {
             const mpu6050_sample_t *s = mpu6050_last();
             s_mpu_print_ms = s_mpu_ms;
             /* pitch 用 0.1° 整数打印，和协议里的单位一致，省得心算小数 */
-            T0_Printf("[T4] pitch=%d rel=%d(0.1deg) ax=%d ay=%d az=%d\r\n",
-                      (int)s->pitch_d01, (int)Pitch_RelValue(),
+            T0_Printf("[T4] pitch=%d filt=%d rel=%d(0.1deg) ax=%d ay=%d az=%d\r\n",
+                      (int)s->pitch_d01, (int)s_pitch_filt, (int)Pitch_RelValue(),
                       (int)s->ax, (int)s->ay, (int)s->az);
           }
         }
@@ -725,7 +739,9 @@ static int16_t Pitch_RelValue(void)
   if (s_pitch_ref_ok == 0u) {
     return 0;
   }
-  v = (int32_t)s->pitch_d01 - (int32_t)s_pitch_ref;
+  (void)s;
+  v = (int32_t)((s_pitch_filt_ok != 0u) ? s_pitch_filt : s->pitch_d01)
+      - (int32_t)s_pitch_ref;
   while (v > 1800)  { v -= 3600; }   /* atan2 在 ±180° 处会跳，先折回来 */
   while (v < -1800) { v += 3600; }
   return (int16_t)v;
@@ -1025,7 +1041,7 @@ static void Run_Loop(void)
        * 但“相对零位的倾角”才是能和关节目标角对比的量。 */
       if (s_mpu_state != 0u) {
         const mpu6050_sample_t *m = mpu6050_last();
-        s_pitch_ref    = m->pitch_d01;
+        s_pitch_ref    = (s_pitch_filt_ok != 0u) ? s_pitch_filt : m->pitch_d01;
         s_pitch_ref_ok = 1u;
         T0_Printf("[T4] 安装零点：pitch_raw=%d(0.1deg)，之后打印的是相对倾角\r\n",
                   (int)s_pitch_ref);
