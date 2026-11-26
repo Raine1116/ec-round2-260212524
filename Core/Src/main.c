@@ -243,7 +243,19 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
+  /* USB 时钟必须是准确的 48MHz，否则主机枚举失败，设备管理器只显示
+   * "无法识别的 USB 设备"。CubeMX 这次把 USB 预分频配成了 PLL÷1（72MHz），
+   * 超出 USB PHY 的上限；这里在 MX_USB_DEVICE_Init() 之前改成 ÷1.5：
+   *   72 MHz ÷ 1.5 = 48 MHz
+   * 放在 USER CODE 区，CubeMX 重新生成工程时不会被覆盖，因此 .ioc 里
+   * 那处配置即使还是 ÷1，重新生成的工程也是好的。 */
+  {
+    RCC_PeriphCLKInitTypeDef s_usb_clk = {0};
 
+    s_usb_clk.PeriphClockSelection = RCC_PERIPHCLK_USB;
+    s_usb_clk.UsbClockSelection    = RCC_USBCLKSOURCE_PLL_DIV1_5;
+    (void)HAL_RCCEx_PeriphCLKConfig(&s_usb_clk);
+  }
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
