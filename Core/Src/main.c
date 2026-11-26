@@ -949,6 +949,7 @@ static const int16_t k_t4_ang[3] = { 250, -250, 0 };   /* 肩目标角 0.1°（�
 static uint8_t  s_t4_run  = 0u;
 static uint8_t  s_t4_idx  = 0u;
 static uint32_t s_t4_hold = 0u;
+static uint32_t s_t4_done = 0u;   /* 动作刚结束的时刻，0=还在动 */
 
 static void Run_T4PrintCompare(void)
 {
@@ -979,6 +980,7 @@ static void Run_T4GoStep(uint8_t idx, uint32_t now)
   app_motion_start(tgt, 900u, APP_PROFILE_SCURVE);
   s_t4_idx  = idx;
   s_t4_hold = now;
+  s_t4_done = 0u;
 }
 
 static void Run_T4TestStart(void)
@@ -999,8 +1001,21 @@ static void Run_T4TestStart(void)
 static void Run_T4Tick(uint32_t now)
 {
   if (s_t4_run == 0u) { return; }
-  if (app_motion_busy() != 0u) { return; }
-  if ((now - s_t4_hold) < 600u) { return; }
+
+  /* 还在动：清掉“已到位”标记，等它停 */
+  if (app_motion_busy() != 0u) {
+    s_t4_done = 0u;
+    return;
+  }
+  /* 刚停下的那一下记时间戳，从这里开始计时 */
+  if (s_t4_done == 0u) {
+    s_t4_done = now;
+    return;
+  }
+  /* 停稳 800ms 再读数：舵机有回差、滤波器也要 400ms 才跟上，
+   * 太早读会读到“还在路上”的中间值，误差会假性变大。 */
+  if ((now - s_t4_done) < 800u) { return; }
+  s_t4_done = 0u;
 
   Run_T4PrintCompare();
 
