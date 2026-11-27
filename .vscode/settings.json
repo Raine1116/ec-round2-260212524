@@ -14,7 +14,7 @@
     //
     //  注意：改完要**把 VSCode 全部关掉重开**，因为进程启动时的 PATH 已经被继承下来了。
     // ===================================================================
-    "cmake.cmakePath": "C:/Users/PC/AppData/Local/Programs/Python/Python314/Scripts/cmake.exe",
+    "cmake.cmakePath": "cube-cmake",
     "cmake.preferredGenerators": [
         "Ninja"
     ],
@@ -24,5 +24,8 @@
         "starm-clangd",
         "--query-driver=${env:CUBE_BUNDLE_PATH}/gnu-tools-for-stm32/14.3.1+st.2/bin/arm-none-eabi-gcc*",
         "--query-driver=${env:CUBE_BUNDLE_PATH}/gnu-tools-for-stm32/14.3.1+st.2/bin/arm-none-eabi-g++*"
+    ],
+    "cmake.configureArgs": [
+        "-DCMAKE_COMMAND=cube-cmake"
     ]
 }

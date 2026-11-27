@@ -83,4 +83,15 @@ int16_t mpu6050_mag_mg(void);
 /* 诊断用：atan2(ay, az) 算出的另一路俯仰角（0.1°），用来判断敏感轴装对没有 */
 int16_t mpu6050_pitch_y_d01(void);
 
+/* ---- 重力向量投影法：不预设敏感轴，用两次姿态测出关节轴 ----
+ * 用法：回零完成时调 mpu6050_ref_capture() 记下参考重力向量；
+ *       然后把关节转动一个已知角度（例如肩 +25°），调 mpu6050_axis_from_ref()
+ *       由两个重力向量的叉乘得到旋转轴；
+ *       之后 mpu6050_angle_about_axis_d01() 返回"绕该轴实际转过的角度"（0.1°，
+ *       带符号，与关节目标角同一量纲、天然 1:1，不受模块贴装朝向影响）。 */
+void    mpu6050_ref_capture(void);
+uint8_t mpu6050_axis_from_ref(void);
+uint8_t mpu6050_axis_valid(void);
+int16_t mpu6050_angle_about_axis_d01(void);
+
 #endif /* MPU6050_H */

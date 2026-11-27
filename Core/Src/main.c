@@ -1007,21 +1007,24 @@ static void Run_T4PrintCompare(void)
 {
   const t4_step_t *st = &k_t4[s_t4_idx];
   int16_t tgt = s_run_tgt[st->axis];
-  int16_t rel = Pitch_RelValue();
-  int16_t err = (int16_t)(rel - tgt);
+  int16_t rel;
+  int16_t err;
 
+  /* 有标定出的关节轴就用"重力向量投影角"，那是真正绕该关节轴转过的角度，
+   * 与目标角同一量纲、天然 1:1；还没标定轴时退回 atan2(ax,az) 的相对值。 */
+  rel = (mpu6050_axis_valid() != 0u) ? mpu6050_angle_about_axis_d01()
+                                     : Pitch_RelValue();
+  err = (int16_t)(rel - tgt);
   if (err < 0) { err = (int16_t)(-err); }
-  /* 同时打印两路俯仰角：
-   *   rel  = atan2(ax, az)，主用的那一路
-   *   py   = atan2(ay, az)，诊断用
-   * 手抬大臂时哪一路跟着变，就说明模块的敏感轴是哪一根；
-   * 两路都几乎不变 = 模块贴在了一块不转的板上（并联四杆的中间板）。 */
-  T0_Printf("[T4] %s：目标=%d py_rel=%d 误差=%d (0.1deg) |a|=%dmg\r\n",
-            st->name, (int)tgt,
-            (int)(mpu6050_pitch_y_d01() - s_pitch_y_ref),
-            (int)err, (int)mpu6050_mag_mg());
-  T0_Printf("[T4]    ax_rel=%d  py_rel=%d  (哪个跟着动，哪个才是真敏感轴)\r\n",
-            (int)rel, (int)(mpu6050_pitch_y_d01() - s_pitch_y_ref));
+
+  T0_Printf("[T4] %s：目标=%d 实测=%d 误差=%d (0.1deg) |a|=%dmg %s\r\n",
+            st->name, (int)tgt, (int)rel, (int)err, (int)mpu6050_mag_mg(),
+            (mpu6050_axis_valid() != 0u) ? "[投影法]" : "[atan2 ax]");
+  /* 同时打印两路 atan2 的结果，答辩时能说明"为什么需要投影法"：
+   * 轴向装歪时 atan2 只能取到 cos(夹角) 的衰减量。 */
+  T0_Printf("[T4]    ax_rel=%d  py_rel=%d\r\n",
+            (int)Pitch_RelValue(),
+            (int)(mpu6050_pitch_y_d01() - s_pitch_y_ref));
 }
 
 static void Run_T4GoStep(uint8_t idx, uint32_t now)
@@ -1075,6 +1078,21 @@ static void Run_T4Tick(uint32_t now)
   s_t4_done = 0u;
 
   Run_T4PrintCompare();
+
+  /* 第一步（肩抬高 +25°）跑完、停稳之后，用"回零姿态"和"抬起 25°"这两个
+   * 重力向量叉乘出肩关节轴，后面几步就用投影法读角度。
+   * 所以第一步的读数是构造出来的（必然等于目标），第二~五步才是真正的验证。 */
+  if (s_t4_idx == 0u)
+  {
+    if (mpu6050_axis_from_ref() != 0u)
+    {
+      T0_Printf("[T4] 已由两次姿态标定出关节轴（重力向量叉乘），后续用投影法\r\n");
+    }
+    else
+    {
+      T0_Printf("[T4] 关节轴标定失败：抬升角度太小或传感器没读到，继续用 atan2\r\n");
+    }
+  }
 
   if ((uint8_t)(s_t4_idx + 1u) >= T4_STEPS) {
     s_t4_run = 0u;
@@ -1202,6 +1220,8 @@ static void Run_Loop(void)
         s_pitch_ref    = (s_pitch_filt_ok != 0u) ? s_pitch_filt : m->pitch_d01;
         s_pitch_y_ref  = mpu6050_pitch_y_d01();   /* 诊断路的同姿态基准 */
         s_pitch_ref_ok = 1u;
+        /* 同时记下回零姿态的重力向量，作为"绕关节轴转角"的零点 */
+        mpu6050_ref_capture();
         T0_Printf("[T4] 安装零点：pitch_raw=%d(0.1deg)，之后打印的是相对倾角\r\n",
                   (int)s_pitch_ref);
       } else {
