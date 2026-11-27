@@ -134,7 +134,27 @@ static uint8_t  s_run_ovr[APP_JOINT_NUM];   /* 1 = 该轴上次命令越界被�
 static uint8_t  s_run_homing  = 1u;         /* 1 = 正在回零 */
 static uint32_t s_run_home_ms = 0;          /* 回零起始时刻 */
 static uint32_t s_run_tick_ms = 0;          /* 上次刷新输出的时刻 */
-static uint8_t  s_run_auto    = 0u;         /* 0=手动 1=自动（状态位 bit0） */
+/* ===== T6 状态机 =====
+ * 四个状态：手动 / 自动 / 回零 / 故障。
+ * 为了不出现"两套真值"，这里只用一个 s_state 记「手动还是自动」，
+ * 回零与故障由两个既有标志推出（s_run_homing / s_run_estop|s_run_fault），
+ * 统一由 Run_CurrentState() 计算当前状态 —— 全工程只有一个状态来源。
+ *
+ * 迁移规则（答辩时会画成一张图）：
+ *   手动 --中按--> 自动 --中按--> 手动         （来回切，不碰输出，所以不甩关节）
+ *   手动/自动 --长按--> 保持本态（手动跑越界自测 / 自动跑 T4 对比）
+ *   任意正常态 --0x21=2 或 上电--> 回零（600ms 线性斜坡，不允许一步跳）
+ *   任意态 --0x22 急停 或 I²C 失效 1 秒--> 故障（冻结输出）
+ *   故障 --长按 或 0x21=3--> 手动            （故障态只能"显式复位"退出）
+ */
+typedef enum {
+    RUN_ST_MANUAL = 0,
+    RUN_ST_AUTO   = 1,
+    RUN_ST_HOMING = 2,
+    RUN_ST_FAULT  = 3
+} run_state_t;
+
+static uint8_t  s_state        = RUN_ST_MANUAL;  /* 只在 MANUAL / AUTO 之间切 */
 static uint8_t  s_run_fault   = 0u;         /* 1 = I²C 失效安全态：停止输出（状态位 bit4|bit2） */
 static uint8_t  s_run_estop   = 0u;         /* 1 = 上位机急停：只能由 0x21 模式=3 清除 */
 static uint32_t s_link_probe_ms = 0u;       /* USB 插拔检测节拍 */
@@ -774,18 +794,79 @@ static int16_t Pitch_RelValue(void)
   return (int16_t)v;
 }
 
+/* 当前状态：故障 > 回零 > 手动/自动。
+ * 优先级不能反 —— 一旦进了故障，哪怕同时在回零也必须报故障。 */
+static uint8_t Run_CurrentState(void)
+{
+  if ((s_run_estop != 0u) || (s_run_fault != 0u)) {
+    return (uint8_t)RUN_ST_FAULT;
+  }
+  if (s_run_homing != 0u) {
+    return (uint8_t)RUN_ST_HOMING;
+  }
+  return s_state;
+}
+
+static const char *Run_StateName(uint8_t st)
+{
+  switch (st) {
+    case RUN_ST_AUTO:   return "自动";
+    case RUN_ST_HOMING: return "回零";
+    case RUN_ST_FAULT:  return "故障";
+    default:            return "手动";
+  }
+}
+
+/* 显式复位：故障态唯一的出口。清掉所有锁存，回到手动，姿态保持不动。 */
+static void Run_ClearFault(void)
+{
+  uint8_t i;
+
+  s_run_estop = 0u;
+  s_run_fault = 0u;
+  s_run_homing = 0u;
+  for (i = 0u; i < APP_JOINT_NUM; i++) {
+    s_run_ovr[i] = 0u;
+  }
+  s_state = (uint8_t)RUN_ST_MANUAL;
+  app_motion_reset(s_run_act);   /* 从当前姿态重新起算，避免复位瞬间跳一下 */
+  T0_Printf("[T6] 故障已复位 -> 手动（姿态保持不动）\r\n");
+}
+
+/* 切换手动/自动。只改标志位，不碰脉宽输出，所以不会甩关节。 */
+static void Run_ToggleAuto(void)
+{
+  uint8_t st = Run_CurrentState();
+
+  if (st == (uint8_t)RUN_ST_FAULT) {
+    T0_Printf("[T6] 当前是故障态，长按按键才能复位\r\n");
+    return;
+  }
+  if (st == (uint8_t)RUN_ST_HOMING) {
+    T0_Printf("[T6] 回零中，等回零完成再切\r\n");
+    return;
+  }
+  s_state = (s_state == (uint8_t)RUN_ST_AUTO) ? (uint8_t)RUN_ST_MANUAL
+                                              : (uint8_t)RUN_ST_AUTO;
+  s_demo_run = 0u;               /* 切状态时停掉演示，避免边切边跑 */
+  app_motion_reset(s_run_act);
+  T0_Printf("[T6] 状态 -> %s\r\n", Run_StateName(Run_CurrentState()));
+}
+
 static uint8_t Run_StatusByte(void)
 {
   uint8_t st = 0u;
   uint8_t i;
+  uint8_t cur = Run_CurrentState();
 
-  if (s_run_auto != 0u)   { st |= 0x01u; }
-  if (s_run_homing != 0u) { st |= 0x02u; }
+  if (cur == (uint8_t)RUN_ST_AUTO)   { st |= 0x01u; }
+  if (cur == (uint8_t)RUN_ST_HOMING) { st |= 0x02u; }
+  /* bit3：插补器正在走（协议文档 §4.2 要求"1 表示正在运动"） */
+  if (app_motion_busy() != 0u) { st |= 0x08u; }
   for (i = 0u; i < APP_JOINT_NUM; i++) {
     if (s_run_ovr[i] != 0u) { st |= 0x04u; break; }
   }
-  if (s_run_fault != 0u) { st |= 0x04u; }   /* I²C 失效安全态：按故障处理，置 bit2 */
-  if (s_run_estop != 0u) { st |= 0x04u; }   /* 急停：同样是故障态，但要显式清除 */
+  if (cur == (uint8_t)RUN_ST_FAULT) { st |= 0x04u; }  /* 急停 / I²C 失效 / 故障态 */
   if (s_mpu_fail >= MPU_FAIL_LIMIT) { st |= 0x10u; }
   {
     /* bit5：连续 3 秒没收到目标角或心跳 —— 保持当前姿态，只置位不动作 */
@@ -831,7 +912,7 @@ static void Run_Init(void)
   s_run_homing  = 1u;
   s_run_home_ms = now;
   s_run_tick_ms = now;
-  s_run_auto    = 0u;
+  s_state       = (uint8_t)RUN_ST_MANUAL;
 
   T0_Printf("[T3] ===== 运行模式：上电回零 %ums =====\r\n", (unsigned)RUN_HOME_MS);
   for (i = 0u; i < APP_JOINT_NUM; i++) {
@@ -866,10 +947,9 @@ static void Run_PrintStatus(void)
 {
   uint8_t i;
 
-  T0_Printf("[T3] 状态=0x%02X %s%s\r\n",
+  T0_Printf("[T3] 状态=0x%02X %s（T6 四态：手动/自动/回零/故障）\r\n",
             (unsigned)Run_StatusByte(),
-            (s_run_auto != 0u) ? "自动" : "手动",
-            (s_run_homing != 0u) ? " 回零中" : "");
+            Run_StateName(Run_CurrentState()));
   for (i = 0u; i < APP_JOINT_NUM; i++) {
     T0_Printf("[T3] J%u %s 目标 ", (unsigned)(i + 1u), g_app_joint[i].name);
     Run_PrintAngle("", s_run_tgt[i]);
@@ -932,6 +1012,17 @@ static void Run_TestClamp(void)
 /* 启动（或重头播放）演示序列：从第 1 步开始 */
 static void Run_DemoStart(void)
 {
+  /* 故障态和回零中不接受演示：故障态必须"显式复位"才能动，
+   * 回零中插一段动作会把 600ms 斜坡打断。 */
+  if (Run_CurrentState() == (uint8_t)RUN_ST_FAULT) {
+    T0_Printf("[T6] 故障态不能动，长按按键复位后再试\r\n");
+    return;
+  }
+  if (Run_CurrentState() == (uint8_t)RUN_ST_HOMING) {
+    T0_Printf("[T6] 回零中，等回零完成\r\n");
+    return;
+  }
+
   s_demo_run     = 1u;
   s_demo_idx     = 0u;
   s_demo_hold_ms = 0u;
@@ -1055,6 +1146,21 @@ static void Run_T4TestStart(void)
     T0_Printf("[T4] 没有安装零点（没读到传感器），先修 I2C\r\n");
     return;
   }
+  /* 回零完成那一刻传感器可能还没出第一笔数据（上电时 MPU 初始化要 ~0.5s，
+   * 而回零 600ms 在第一次进入主循环时就已经走完了），所以参考重力向量要在这里
+   * 补记一次——此时机械臂正停在回零姿态，正是我们要的零点。 */
+  if (mpu6050_ref_valid() == 0u) {
+    mpu6050_ref_capture();
+    if (s_pitch_filt_ok != 0u) {
+      s_pitch_ref = s_pitch_filt;
+    } else {
+      s_pitch_ref = mpu6050_last()->pitch_d01;
+    }
+    s_pitch_y_ref = mpu6050_pitch_y_d01();
+    if (mpu6050_ref_valid() != 0u) {
+      T0_Printf("[T4] 已在回零姿态补记参考重力向量\r\n");
+    }
+  }
   s_t4_run = 1u;
   Run_T4GoStep(0u, HAL_GetTick());
   T0_Printf("[T4] ===== 对比测试 %u 步 =====\r\n", (unsigned)T4_STEPS);
@@ -1090,7 +1196,9 @@ static void Run_T4Tick(uint32_t now)
     }
     else
     {
-      T0_Printf("[T4] 关节轴标定失败：抬升角度太小或传感器没读到，继续用 atan2\r\n");
+      T0_Printf("[T4] 关节轴标定失败：ref_ok=%u |gx-g|=%d/1000，继续用 atan2\r\n",
+                (unsigned)mpu6050_ref_valid(),
+                (int)(mpu6050_axis_cross_mag() * 1000.0f));
     }
   }
 
@@ -1128,30 +1236,39 @@ static void Run_LinkTick(uint32_t now)
     T0_Printf("[T5a] 收到急停 0x22：已停止输出，状态=0x%02X\r\n", (unsigned)Run_StatusByte());
   }
 
-  /* ---- 3) 模式切换 ---- */
+  /* ---- 3) 模式切换（0x21）：全部走 T6 状态机，和按键共用同一个出口 ---- */
   if (lk->has_mode != 0u) {
     lk->has_mode = 0u;
     switch (lk->mode) {
       case 0u:                            /* 手动 */
-        s_run_auto = 0u;
-        T0_Printf("[T5a] 模式=手动\r\n");
+        if (Run_CurrentState() == (uint8_t)RUN_ST_FAULT) {
+          T0_Printf("[T6] 故障态：模式 0 无效，要发 0x21=3 复位\r\n");
+        } else {
+          s_state = (uint8_t)RUN_ST_MANUAL;
+          T0_Printf("[T6] 模式=手动\r\n");
+        }
         break;
       case 1u:                            /* 自动 */
-        s_run_auto = 1u;
-        T0_Printf("[T5a] 模式=自动\r\n");
+        if (Run_CurrentState() == (uint8_t)RUN_ST_FAULT) {
+          T0_Printf("[T6] 故障态：模式 1 无效，要发 0x21=3 复位\r\n");
+        } else {
+          s_state = (uint8_t)RUN_ST_AUTO;
+          T0_Printf("[T6] 模式=自动\r\n");
+        }
         break;
       case 2u:                            /* 回零 */
-        s_run_estop   = 0u;
-        s_run_homing  = 1u;
-        s_run_home_ms = now;
-        s_demo_run    = 0u;
-        s_t4_run      = 0u;
-        T0_Printf("[T5a] 模式=回零\r\n");
+        if (Run_CurrentState() == (uint8_t)RUN_ST_FAULT) {
+          T0_Printf("[T6] 故障态：模式 2 无效，要发 0x21=3 复位\r\n");
+        } else {
+          s_run_homing  = 1u;
+          s_run_home_ms = now;
+          s_demo_run    = 0u;
+          s_t4_run      = 0u;
+          T0_Printf("[T6] 模式=回零（600ms 线性斜坡）\r\n");
+        }
         break;
-      case 3u:                            /* 清故障 */
-        s_run_estop = 0u;
-        s_run_fault = 0u;
-        for (i = 0u; i < APP_JOINT_NUM; i++) { s_run_ovr[i] = 0u; }
+      case 3u:                            /* 清故障 = 显式复位 */
+        Run_ClearFault();
         T0_Printf("[T5a] 模式=清故障，状态=0x%02X\r\n", (unsigned)Run_StatusByte());
         break;
       default:
@@ -1270,7 +1387,7 @@ static void Run_Loop(void)
           Pwm_SetPulse(i, p);
         }
         s_run_act[i] = out[i];
-      }
+                                                                                                                                                      }
     }
   }
 
@@ -1280,21 +1397,41 @@ static void Run_Loop(void)
   /* ---- 阶段 2c：T4 对比测试推进 ---- */
   Run_T4Tick(now);
 
-  /* ---- 阶段 3：按键 ---- */
+  /* ---- 阶段 3：按键（T6 状态机的按键入口） ----
+   *   短按          : 翻转 LED（保住 T0 判据）+ 重播演示动作
+   *   中按 300~1000 : 手动 <-> 自动 互切（只改标志，不碰输出，所以不甩关节）
+   *   长按 >1000    :
+   *       故障态 -> 显式复位（故障态唯一的出口）
+   *       手动   -> 越界钳位自测（T3 证据）
+   *       自动   -> 目标角 vs 实测倾角五步对比（T4 证据）
+   *       回零中 -> 忽略（避免打断回零斜坡）
+   */
   switch (Key_Scan()) {
     case KEY_EV_SHORT:
-      /* 翻转 LED：既保住 T0「按键能翻转 LED」这条判据，也给操作一个即时反馈 */
       s_blink_en = (uint8_t)(!s_blink_en);
       T0_SetLed(1u);
       s_led_ms = now;
-      Run_DemoStart();          /* 同时启动/重头播放演示动作 */
+      Run_DemoStart();
       break;
     case KEY_EV_MEDIUM:
+      Run_ToggleAuto();
       Run_PrintStatus();
-      Run_T4TestStart();      /* 再跑一遍「目标角 vs 实测倾角」对比 */
       break;
     case KEY_EV_LONG:
-      Run_TestClamp();
+      switch (Run_CurrentState()) {
+        case RUN_ST_FAULT:
+          Run_ClearFault();
+          break;
+        case RUN_ST_HOMING:
+          T0_Printf("[T6] 回零中，长按忽略\r\n");
+          break;
+        case RUN_ST_AUTO:
+          Run_T4TestStart();
+          break;
+        default:                       /* 手动 */
+          Run_TestClamp();
+          break;
+      }
       break;
     default:
       break;

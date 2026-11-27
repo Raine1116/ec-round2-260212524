@@ -221,6 +221,57 @@ uint8_t mpu6050_init(void)
   return 1u;
 }
 
+/* 连续读失败计数：用来触发总线复活 */
+static uint8_t s_fail_streak = 0u;
+
+/* I²C 总线复活（"九时钟 + STOP"）
+ *
+ * 为什么需要它：SDA 是在一次传输中途被拔掉的，从机（MPU）会停在"等下一个 SCL"
+ * 的状态并一直把 SDA 拉低；主机这边 HAL 也会留着 BUSY 标志。这时候就算把线
+ * 插回去，HAL_I2C_Mem_Read 依然超时，看起来就是"插回去也不恢复"。
+ *
+ * 标准做法：DeInit 掉 I²C，把 SCL 临时当普通输出口打 9 个时钟，让从机把卡住的
+ * 那半个字节走完并释放 SDA，再补一个 STOP，最后重新 Init。 */
+static void mpu_bus_recover(void)
+{
+  GPIO_InitTypeDef gi = {0};
+  uint8_t i;
+
+  (void)HAL_I2C_DeInit(&hi2c1);
+
+  gi.Mode  = GPIO_MODE_OUTPUT_OD;
+  gi.Pull  = GPIO_PULLUP;
+  gi.Speed = GPIO_SPEED_FREQ_HIGH;
+  gi.Pin   = GPIO_PIN_6;                 /* SCL = PB6 */
+  HAL_GPIO_Init(GPIOB, &gi);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);
+
+  gi.Mode = GPIO_MODE_INPUT;             /* SDA = PB7，先当输入看从机放不放手 */
+  gi.Pin  = GPIO_PIN_7;
+  HAL_GPIO_Init(GPIOB, &gi);
+
+  for (i = 0u; i < 9u; i++)
+  {
+    for (volatile uint32_t d = 0u; d < 120u; d++) { __NOP(); }
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_RESET);
+    for (volatile uint32_t d = 0u; d < 120u; d++) { __NOP(); }
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);
+    for (volatile uint32_t d = 0u; d < 120u; d++) { __NOP(); }
+  }
+
+  /* 补 STOP：SCL 高电平期间 SDA 由低变高 */
+  gi.Mode = GPIO_MODE_OUTPUT_OD;
+  gi.Pin  = GPIO_PIN_7;
+  HAL_GPIO_Init(GPIOB, &gi);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
+  for (volatile uint32_t d = 0u; d < 120u; d++) { __NOP(); }
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_SET);
+  for (volatile uint32_t d = 0u; d < 120u; d++) { __NOP(); }
+
+  /* HAL_I2C_Init 内部会调 MspInit，把 PB6/PB7 恢复成复用开漏 */
+  (void)HAL_I2C_Init(&hi2c1);
+}
+
 uint8_t mpu6050_update(void)
 {
   mpu6050_sample_t raw;
@@ -261,8 +312,17 @@ uint8_t mpu6050_update(void)
 
   if (got == 0u)
   {
+    /* 连续 3 次（约 300ms）都读不到就复活一次总线。
+     * 线真拔掉时这样做也无害，插回来的瞬间就能自己爬出 BUSY。 */
+    if (s_fail_streak < 255u) { s_fail_streak++; }
+    if (s_fail_streak >= 3u)
+    {
+      mpu_bus_recover();
+      s_fail_streak = 0u;
+    }
     return 0u;
   }
+  s_fail_streak = 0u;
 
   raw = best;
   s_mag_mg = (int16_t)(sqrtf((float)best_m2) / MPU_ACC_LSB_PER_G * 1000.0f);
@@ -443,6 +503,20 @@ static uint8_t vec_norm3(float v[3])
   return 1u;
 }
 
+/* 诊断用：最近一次 axis_from_ref 里 |g_ref × g| 的值（归一化后的叉乘模）。
+ * sin(夹角) 就是这个量；小于 0.05（约 3°）说明两次姿态几乎没差别。 */
+static float s_cross_mag = 0.0f;
+
+float mpu6050_axis_cross_mag(void)
+{
+  return s_cross_mag;
+}
+
+uint8_t mpu6050_ref_valid(void)
+{
+  return s_ref_ok;
+}
+
 /* 取当前这一拍的重力单位向量（用未做符号翻转的原始三轴，物理意义明确） */
 static uint8_t mpu_gravity_unit(float g[3])
 {
@@ -482,6 +556,7 @@ uint8_t mpu6050_axis_from_ref(void)
 
   vec_cross3(s_g_ref, g, n);
   mag = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+  s_cross_mag = mag;   /* 诊断用，失败时也要能看到真实值 */
 
   /* 转过 25° 时 |g_ref × g| = sin(25°) = 0.42；
    * 小于 0.05（约 3°）就认为没动过，轴不可信。 */

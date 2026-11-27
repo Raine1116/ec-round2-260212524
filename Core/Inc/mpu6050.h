@@ -94,4 +94,11 @@ uint8_t mpu6050_axis_from_ref(void);
 uint8_t mpu6050_axis_valid(void);
 int16_t mpu6050_angle_about_axis_d01(void);
 
+/* 诊断用：最近一次 mpu6050_axis_from_ref() 里 |g_ref × g| 的值。
+ * 它就是 sin(两次姿态的夹角)：0.05 约等于 3°，0.42 约等于 25°。
+ * 如果这个值很小，说明"回零"和"抬起 25°"这两次记到的重力向量几乎一样。 */
+float   mpu6050_axis_cross_mag(void);
+/* 回零时那一笔参考向量有没有记上（1=记上了）。 */
+uint8_t mpu6050_ref_valid(void);
+
 #endif /* MPU6050_H */
