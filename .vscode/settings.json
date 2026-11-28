@@ -14,6 +14,11 @@
     //
     //  注意：改完要**把 VSCode 全部关掉重开**，因为进程启动时的 PATH 已经被继承下来了。
     // ===================================================================
+    // ---- 编码固化：防止编辑器把源文件存成 UTF-8 with BOM / CRLF ----
+    // 任务书 2.2 要求「源文件统一 UTF-8（无 BOM）」；
+    // 之前手滑点了状态栏的编码切换，main.c 被存成 BOM + CRLF 过一次。
+    "files.encoding": "utf8",
+    "files.eol": "\n",
     "cmake.cmakePath": "cube-cmake",
     "cmake.preferredGenerators": [
         "Ninja"

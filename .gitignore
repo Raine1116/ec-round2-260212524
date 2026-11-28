@@ -3,7 +3,6 @@
 # ---------------------------------------------------------------------------
 build/
 mx.scratch
-!.settings
 
 *.o
 *.obj
@@ -39,6 +38,7 @@ Listings/
 !.vscode/launch.json
 !.vscode/extensions.json
 .vs/
+.settings/
 .cache/
 *.swp
 *~
