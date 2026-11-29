@@ -939,7 +939,7 @@ static void Run_KinSelfTest(void)
   pts[2][1] = 0;
   pts[2][2] = (int32_t)KIN_H_MM;      /* 正好在肩轴正下方 = 半径 0，应当被判"太近" */
 
-  T0_Printf("[A1] L1=%u L2=%u H=%u mm (placeholder)\r\n",
+  T0_Printf("[A1] L1=%u L2=%u H=%u mm\r\n",
             (unsigned)KIN_L1_MM, (unsigned)KIN_L2_MM, (unsigned)KIN_H_MM);
 
   for (i = 0u; i < 3u; i++) {
