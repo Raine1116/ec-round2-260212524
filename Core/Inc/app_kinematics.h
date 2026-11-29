@@ -29,18 +29,19 @@
 
 #include <stdint.h>
 
-/* ---- 连杆尺寸（mm），装完用尺子量完改这三个数就行 ---- */
+/* ---- 连杆尺寸（mm）：2026-11-29 实测，单位 mm，中心到中心 ---- */
+/* 实测方法见 docs/A1量取示意.png：①肩轴 ②肘轴 ③爪尖 */
 /* 肩关节轴心 -> 肘关节轴心 */
 #ifndef KIN_L1_MM
-#define KIN_L1_MM   100
+#define KIN_L1_MM    50
 #endif
-/* 肘关节轴心 -> 夹爪根部（末端点） */
+/* 肘关节轴心 -> 夹爪尖端（夹爪闭合时的最前端） */
 #ifndef KIN_L2_MM
-#define KIN_L2_MM   100
+#define KIN_L2_MM   140
 #endif
-/* 底座转台面 -> 肩关节轴心的高度 */
+/* 桌面（台面）-> 肩关节轴心的垂直高度 */
 #ifndef KIN_H_MM
-#define KIN_H_MM    55
+#define KIN_H_MM   160
 #endif
 
 /* 逆解结果码：0 表示成功，非 0 都是"拒绝执行"，并把原因带给调用者 */

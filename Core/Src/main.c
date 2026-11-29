@@ -899,6 +899,8 @@ static uint8_t Run_SetAngle(uint8_t axis, int16_t angle_d01)
 /* ---------------------------------------------------------------------------
  * A1 运动学逆解：上电自检
  *
+ * 三个点分别覆盖三种拒绝原因：软限位 / 够不着 / 太近。
+ *
  * 目的不是"算得多准"，而是证明三件事：
  *   1) 逆解代码真的被编进固件、能跑（不是只躺在仓库里）；
  *   2) 可达性 / 奇异 / 关节越限三种拒绝路径都覆盖到了；
@@ -920,7 +922,7 @@ static const char *Kin_ResultName(uint8_t rc)
 
 static void Run_KinSelfTest(void)
 {
-  static const char *const what[3] = { "reach", "far", "axis" };
+  static const char *const what[3] = { "reach", "far", "near" };
   int32_t pts[3][3];
   int16_t q[3] = { 0, 0, 0 };
   uint8_t i;
@@ -935,7 +937,7 @@ static void Run_KinSelfTest(void)
 
   pts[2][0] = 0;
   pts[2][1] = 0;
-  pts[2][2] = (int32_t)KIN_H_MM + ((int32_t)KIN_L1_MM + (int32_t)KIN_L2_MM) / 2;
+  pts[2][2] = (int32_t)KIN_H_MM;      /* 正好在肩轴正下方 = 半径 0，应当被判"太近" */
 
   T0_Printf("[A1] L1=%u L2=%u H=%u mm (placeholder)\r\n",
             (unsigned)KIN_L1_MM, (unsigned)KIN_L2_MM, (unsigned)KIN_H_MM);
