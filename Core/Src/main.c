@@ -922,7 +922,7 @@ static void Run_KinSelfTest(void)
 {
   static const char *const what[3] = { "reach", "far", "axis" };
   int32_t pts[3][3];
-  int16_t q[3];
+  int16_t q[3] = { 0, 0, 0 };
   uint8_t i;
 
   pts[0][0] = ((int32_t)KIN_L1_MM + (int32_t)KIN_L2_MM) * 3 / 5;
@@ -943,9 +943,13 @@ static void Run_KinSelfTest(void)
   for (i = 0u; i < 3u; i++) {
     uint8_t rc = app_kin_inverse(pts[i][0], pts[i][1], pts[i][2], q);
 
-    T0_Printf("[A1] %s(%d,%d,%d) rc=%s q=%d/%d/%d\r\n", what[i],
-              (int)pts[i][0], (int)pts[i][1], (int)pts[i][2],
-              Kin_ResultName(rc), (int)q[0], (int)q[1], (int)q[2]);
+    T0_Printf("[A1] %s(%d,%d,%d) rc=%s\r\n", what[i],
+              (int)pts[i][0], (int)pts[i][1], (int)pts[i][2], Kin_ResultName(rc));
+    if (rc == KIN_OK) {
+      /* 只有真正解出来了才打印角度：rc != KIN_OK 时 q 不会被写 */
+      T0_Printf("[A1]   q1=%d q2=%d q3=%d (0.1deg)\r\n",
+                (int)q[0], (int)q[1], (int)q[2]);
+    }
   }
 }
 
