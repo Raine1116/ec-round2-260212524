@@ -62,6 +62,7 @@
 | 2026-11-28 | `docs/` `README.md` `AI.MD` 等 | 交付文档与仓库整理合成一次提交：设计说明按 5.3 补全（状态机迁移图、原理图标注、实物附图、采购清单、交付物对照）、安全检查表按实际硬件重写、原理图重画补连接点与网络标签、README 导航重写并上移、统一编码 UTF-8 无 BOM+LF、AI.MD 改成一提交一行 | 采用 | 干净克隆 Debug/Release 零 warning；全库链接与图片可解析；记录条数与 `git log --grep` 一致 | `d318810` |
 | 2026-11-29 | `CMakeLists.txt` `Core/Src/main.c` `README.md` 等 4 个 | A1 逆解接入固件：`target_sources` 加 `app_kinematics.c`、修 8 行错位注释、新增 `Run_KinSelfTest()` 上电自检、文档尺寸更新 | 采用 | 两预设 25/25 零 warning；`test_kinematics.c` 18 项往返全过 | `49d33c3` |
 | 2026-11-29 | `Core/Src/main.c` `README.md` | A1 自检：未解出角度时不打印 q（原实现打印未初始化数组，串口出现 q=0/0/13600），并同步构建尺寸 | 采用 | 实机串口原样复现；改后两预设零 warning，Release 45788 B / Debug 65428 B | `a2201a1` |
+| 2026-11-29 | `Core/Inc/app_kinematics.h` `Core/Src/main.c` | A1 连杆尺寸改实测值 50/140/160 mm，自检点改为覆盖 越限/够不着/太近 三种拒绝 | 采用 | 主机扫描三点分别得 LIMIT / TOO_FAR / TOO_CLOSE；两预设零 warning，Release 45792 B | `baef8b5` |
 
 ## 3 未采用的部分
 
