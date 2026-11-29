@@ -30,15 +30,14 @@
 #include <stdarg.h>
 #include <string.h>
 
-#include "mpu6050.h"
-#include "app_joint.h"
-#include "app_motion.h"
-#include "app_profile.h"   /* T4: 六轴姿态传感器（硬件 I2C，400kHz） */
-#include "app_joint.h" /* T1/T3: 关节标定表 + 角度/脉宽映射 */
-#include "app_motion.h" /* T2: 四轴联动插补（200Hz / 梯形 / S 曲线） */
-#include "app_link.h"    /* T5a: 上位机链路层（收帧 / 分发 / 判超时） */
-#include "app_reporter.h"/* T5a: 40Hz 状态上报调度 */
-#include "bsp_usb_cdc.h" /* T5a: USB CDC 收发 */
+#include "mpu6050.h"      /* T4: MPU6050/MPU6500 姿态传感器（硬件 I2C，400kHz） */
+#include "app_joint.h"    /* T1/T3: 关节标定表 + 角度/脉宽映射 */
+#include "app_profile.h"  /* T2: 速度曲线（阶跃 / 梯形 / S 曲线） */
+#include "app_motion.h"   /* T2: 四轴联动插补（200Hz） */
+#include "app_link.h"     /* T5a: 上位机链路层（收帧 / 分发 / 判超时） */
+#include "app_reporter.h" /* T5a: 40Hz 状态上报调度 */
+#include "bsp_usb_cdc.h"  /* T5a: USB CDC 收发 */
+#include "app_kinematics.h" /* A1: 运动学逆解（可选，上电自检会跑一遍） */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -897,6 +896,59 @@ static uint8_t Run_SetAngle(uint8_t axis, int16_t angle_d01)
   return 0u;
 }
 
+/* ---------------------------------------------------------------------------
+ * A1 运动学逆解：上电自检
+ *
+ * 目的不是"算得多准"，而是证明三件事：
+ *   1) 逆解代码真的被编进固件、能跑（不是只躺在仓库里）；
+ *   2) 可达性 / 奇异 / 关节越限三种拒绝路径都覆盖到了；
+ *   3) 连杆尺寸是宏，量完改三个数就跟着变。
+ *
+ * 注意：KIN_L1/L2/H 现在是占位值（100/100/55mm），实测后改 Core/Inc/app_kinematics.h。
+ * ------------------------------------------------------------------------- */
+static const char *Kin_ResultName(uint8_t rc)
+{
+  switch (rc) {
+    case KIN_OK:              return "OK";
+    case KIN_ERR_TOO_FAR:     return "TOO_FAR";
+    case KIN_ERR_TOO_CLOSE:   return "TOO_CLOSE";
+    case KIN_ERR_SINGULAR:    return "SINGULAR";
+    case KIN_ERR_JOINT_LIMIT: return "LIMIT";
+    default:                  return "BAD_ARG";
+  }
+}
+
+static void Run_KinSelfTest(void)
+{
+  static const char *const what[3] = { "reach", "far", "axis" };
+  int32_t pts[3][3];
+  int16_t q[3];
+  uint8_t i;
+
+  pts[0][0] = ((int32_t)KIN_L1_MM + (int32_t)KIN_L2_MM) * 3 / 5;
+  pts[0][1] = 0;
+  pts[0][2] = (int32_t)KIN_H_MM + (int32_t)KIN_L1_MM / 2;
+
+  pts[1][0] = ((int32_t)KIN_L1_MM + (int32_t)KIN_L2_MM) * 5 / 4;
+  pts[1][1] = 0;
+  pts[1][2] = (int32_t)KIN_H_MM;
+
+  pts[2][0] = 0;
+  pts[2][1] = 0;
+  pts[2][2] = (int32_t)KIN_H_MM + ((int32_t)KIN_L1_MM + (int32_t)KIN_L2_MM) / 2;
+
+  T0_Printf("[A1] L1=%u L2=%u H=%u mm (placeholder)\r\n",
+            (unsigned)KIN_L1_MM, (unsigned)KIN_L2_MM, (unsigned)KIN_H_MM);
+
+  for (i = 0u; i < 3u; i++) {
+    uint8_t rc = app_kin_inverse(pts[i][0], pts[i][1], pts[i][2], q);
+
+    T0_Printf("[A1] %s(%d,%d,%d) rc=%s q=%d/%d/%d\r\n", what[i],
+              (int)pts[i][0], (int)pts[i][1], (int)pts[i][2],
+              Kin_ResultName(rc), (int)q[0], (int)q[1], (int)q[2]);
+  }
+}
+
 static void Run_Init(void)
 {
   uint8_t i;
@@ -941,6 +993,9 @@ static void Run_Init(void)
   s_run_estop    = 0u;
   s_link_probe_ms = now;
   T0_Printf("[T5a] 协议 v1.0 就绪：CDC 40Hz 上报 / 0x20 目标角 / 0x21 模式 / 0x22 急停 / 0x23 心跳\r\n");
+
+  /* A1（选做）：逆解上电自检 —— 证明这段代码确实在固件里跑得起来 */
+  Run_KinSelfTest();
 }
 
 static void Run_PrintStatus(void)

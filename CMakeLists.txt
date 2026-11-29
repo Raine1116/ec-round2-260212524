@@ -47,16 +47,22 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 )
 
 # Add sources to executable
+# A1 运动学逆解是纯数学模块（sqrtf / acosf / atan2f），Debug 预设的 -Og 会把这段
+# 浮点代码展开得很大。它对时序不敏感（只在开机自检和后续上位机目标角时调用，不在
+# 200Hz 插补中断里），所以单独用 -Os 压体积，避免 Debug 预设顶到 64KB 上限。
+set_source_files_properties(Core/Src/app_kinematics.c PROPERTIES COMPILE_OPTIONS "-Os")
+
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
-    Core/Src/app_joint.c
-    Core/Src/app_profile.c
-    Core/Src/app_motion.c    # 关节标定表 + 角度/脉宽映射（T1 / T3）
-    Core/Src/mpu6050.c      # MPU6050/MPU6500 兼容驱动（T4）
-    Core/Src/protocol.c     # 上位机协议 V1.0 编解码（T5a / T5b 共用）
-    Core/Src/app_reporter.c # 状态上报调度：40Hz 定长帧、缓冲满丢最旧、不阻塞（T5a）
-    Core/Src/bsp_usb_cdc.c  # USB CDC 发送接口（USB 使能前是占位实现）
-    Core/Src/app_link.c     # 链路层：收帧 / 命令分发 / 超时判定（T5a）
+    Core/Src/app_joint.c      # 关节标定表 + 角度/脉宽映射（T1 / T3）
+    Core/Src/app_profile.c    # 速度曲线：阶跃 / 梯形 / S 曲线（T2）
+    Core/Src/app_motion.c     # 四轴联动插补：共用归一化进度，同起同停（T2）
+    Core/Src/mpu6050.c        # MPU6050/MPU6500 兼容驱动 + 重力向量投影法（T4）
+    Core/Src/protocol.c       # 上位机协议 V1.0 编解码（T5a / T5b 共用）
+    Core/Src/app_reporter.c   # 状态上报调度：40Hz 定长帧、缓冲满丢最旧、不阻塞（T5a）
+    Core/Src/bsp_usb_cdc.c    # USB CDC 收发（发送暂存区 + 接收环形缓冲）（T5a）
+    Core/Src/app_link.c       # 链路层：收帧 / 命令分发 / 超时判定（T5a）
+    Core/Src/app_kinematics.c # 运动学逆解：可达性 / 奇异 / 关节越限判定（A1）
 )
 
 # Add include paths

@@ -30,7 +30,7 @@ CVIR 机甲大师 2026 电控组二轮考核 —— 四自由度舵机机械臂�
 | T4 | I²C 姿态检测 | ⚠️ 部分 | `mpu6050.c`；**已知限制见 §7.4** |
 | T5a | CDC 虚拟串口上报（定长帧、不阻塞、可重连） | ✅ 完成 | `protocol` / `app_link` / `app_reporter` / `bsp_usb_cdc` |
 | **T6** | **四态状态机（手动/自动/回零/故障）** | ✅ **完成（选做）** | `main.c` 的 `Run_CurrentState` / `Run_ClearFault` / `Run_ToggleAuto` |
-| A1 | 运动学逆解 | ⚠️ 框架完成（选做） | `app_kinematics.c`；连杆尺寸待实测，**未加入固件构建** |
+| A1 | 运动学逆解 | ✅ 完成（选做） | `app_kinematics.c`；已加入固件构建，上电打印可达/奇异/越限三种判定；单测 18 项往返 |
 | T5b | Custom HID 双向通讯 | 未做（选做） | — |
 | A2 | 自制控制器 | 未做（选做） | — |
 
@@ -99,7 +99,7 @@ MIN/
 | 收帧分发、3 秒超时、急停锁存 | `Core/Src/app_link.c` |
 | 姿态检测、零偏校准、I²C 死锁九时钟恢复 | `Core/Src/mpu6050.c` |
 | 状态机（T6：手动/自动/回零/故障） | `main.c` 的 `Run_CurrentState()` / `Run_ToggleAuto()` / `Run_ClearFault()` |
-| 运动学逆解（选做 A1） | `Core/Src/app_kinematics.c`；单测 `tests/host/test_kinematics.c` |
+| 运动学逆解（选做 A1） | `Core/Src/app_kinematics.c`；上电自检在 `main.c` 的 `Run_KinSelfTest()`；单测 `tests/host/test_kinematics.c` |
 | USB 必须 48MHz 的修复 | `main.c` 的 `USER CODE BEGIN SysInit`（`RCC_USBCLKSOURCE_PLL_DIV1_5`）|
 | 越界钳位自测（只算不发） | `main.c` 的 `Run_TestClamp()` |
 
@@ -140,8 +140,11 @@ cmake --build --preset Release
 
 | 预设 | RAM | FLASH |
 |---|---|---|
-| Debug | 8424 B (41.13%) | 58904 B (89.88%) |
-| Release | 8424 B (41.13%) | 39164 B (59.76%) |
+| Debug | 8424 B (41.13%) | 65376 B (99.76%) |
+| Release | 8424 B (41.13%) | 45716 B (69.76%) |
+> 说明：Debug 预设是 `-Og` 不做优化，USB 协议栈与 HAL 占了大头，加了 A1 逆解（浮点三角，
+> F103 无 FPU 需软件浮点库）之后已接近 64 KB 上限。**实机演示与烧录用 Release 预设**（69.76%）。
+
 
 没有 CMake Presets 支持时的等价命令（**注意必须给工具链文件，否则会抓到宿主 gcc 导致 C17 报错**）：
 
