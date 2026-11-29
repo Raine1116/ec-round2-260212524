@@ -60,6 +60,7 @@
 | 2026-11-27 | `Core/Src/main.c` `Core/Src/mpu6050.c` 等 3 个 | T6 四态状态机 + status bit3「运动中」；I²C 死锁用九时钟复活；修 main.c 的 BOM | 采用 | 六条判据实机全过；拔 SDA 1 秒内 `0x14`、插回 <1 秒恢复 `0x00` | `8c1527b` |
 | 2026-11-28 | `Core/Src/app_kinematics.c` `Core/Inc/app_kinematics.h` 等 3 个 | A1 运动学逆解框架 + 主机端往返单元测试（未接入固件构建） | 采用 | 18 项逆解→正解往返全过，误差 0~1mm | `f3aad4f` |
 | 2026-11-28 | `docs/` `README.md` `AI.MD` 等 | 交付文档与仓库整理合成一次提交：设计说明按 5.3 补全（状态机迁移图、原理图标注、实物附图、采购清单、交付物对照）、安全检查表按实际硬件重写、原理图重画补连接点与网络标签、README 导航重写并上移、统一编码 UTF-8 无 BOM+LF、AI.MD 改成一提交一行 | 采用 | 干净克隆 Debug/Release 零 warning；全库链接与图片可解析；记录条数与 `git log --grep` 一致 | `d318810` |
+| 2026-11-29 | `CMakeLists.txt` `Core/Src/main.c` `README.md` 等 4 个 | A1 逆解接入固件：`target_sources` 加 `app_kinematics.c`、修 8 行错位注释、新增 `Run_KinSelfTest()` 上电自检、文档尺寸更新 | 采用 | 两预设 25/25 零 warning；`test_kinematics.c` 18 项往返全过 | `49d33c3` |
 
 ## 3 未采用的部分
 
